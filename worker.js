@@ -159,6 +159,41 @@ async function ensureColumn(env, table, column, definition) {
     }
   }
 }
+
+async function ensureLendingProducts(env) {
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS lending_products (
+    product_code TEXT PRIMARY KEY, category TEXT NOT NULL CHECK(category IN ('vehicle_loan','credit_card')),
+    display_name TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, pricing_json TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1, updated_by TEXT, updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  )`).run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS product_pricing_history (
+    id TEXT PRIMARY KEY, product_code TEXT NOT NULL, version INTEGER NOT NULL,
+    pricing_json TEXT NOT NULL, actor_user_id TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(product_code,version)
+  )`).run();
+  const defaults = [
+    ['NEW_CAR','vehicle_loan','New Car Loan',{processingRate:1.5,minProcessingFee:1000,maxProcessingFee:25000,fileCharge:1100,documentationCharge:500,maxFinancePercent:90,minTenure:12,maxTenure:84}],
+    ['USED_CAR','vehicle_loan','Used Car Loan',{processingRate:2,minProcessingFee:1000,maxProcessingFee:25000,fileCharge:1100,documentationCharge:500,valuationCharge:1000,maxFinancePercent:80,minTenure:12,maxTenure:60}],
+    ['NEW_BIKE','vehicle_loan','New Bike Loan',{processingRate:2,minProcessingFee:1000,maxProcessingFee:25000,fileCharge:1100,documentationCharge:500,maxFinancePercent:85,minTenure:12,maxTenure:60}],
+    ['USED_BIKE','vehicle_loan','Used Bike Loan',{processingRate:2.5,minProcessingFee:1000,maxProcessingFee:25000,fileCharge:1100,documentationCharge:500,valuationCharge:1000,maxFinancePercent:75,minTenure:12,maxTenure:36}],
+    ['SILVER','credit_card','Silver Card',{joiningFee:499,annualFee:499,rewardRate:0.5,minLimit:10000,maxLimit:75000}],
+    ['PLATINUM','credit_card','Platinum Card',{joiningFee:999,annualFee:1499,rewardRate:1,minLimit:50000,maxLimit:200000}],
+    ['SIGNATURE','credit_card','Signature Card',{joiningFee:2499,annualFee:4999,rewardRate:1.5,minLimit:100000,maxLimit:500000}],
+    ['INFINITE','credit_card','Infinite Card',{joiningFee:7500,annualFee:15000,rewardRate:2,minLimit:300000,maxLimit:1500000}]
+  ];
+  for (const [code,category,name,pricing] of defaults) {
+    const exists=await env.DB.prepare('SELECT product_code FROM lending_products WHERE product_code=?').bind(code).first();
+    if(!exists){const json=JSON.stringify(pricing);await env.DB.prepare('INSERT INTO lending_products(product_code,category,display_name,pricing_json) VALUES(?,?,?,?)').bind(code,category,name,json).run();await env.DB.prepare('INSERT OR IGNORE INTO product_pricing_history(id,product_code,version,pricing_json) VALUES(?,?,1,?)').bind(uid(),code,json).run();}
+  }
+  for (const [table,col,def] of [
+    ['loan_applications','product_code',"TEXT NOT NULL DEFAULT 'PERSONAL'"],['loan_applications','vehicle_condition',"TEXT NOT NULL DEFAULT ''"],['loan_applications','vehicle_make_model',"TEXT NOT NULL DEFAULT ''"],['loan_applications','vehicle_year',"INTEGER NOT NULL DEFAULT 0"],['loan_applications','vehicle_price',"INTEGER NOT NULL DEFAULT 0"],['loan_applications','down_payment',"INTEGER NOT NULL DEFAULT 0"],['loan_applications','pricing_version','INTEGER NOT NULL DEFAULT 0'],['loan_applications','processing_rate','REAL NOT NULL DEFAULT 0'],['loan_applications','documentation_charge','INTEGER NOT NULL DEFAULT 0'],['loan_applications','valuation_charge','INTEGER NOT NULL DEFAULT 0'],['loan_applications','pricing_snapshot_json',"TEXT NOT NULL DEFAULT '{}'"],
+    ['card_applications','product_code',"TEXT NOT NULL DEFAULT 'SILVER'"],['card_applications','pricing_version','INTEGER NOT NULL DEFAULT 0'],['card_applications','joining_fee_snapshot','INTEGER NOT NULL DEFAULT 0'],['card_applications','annual_fee_snapshot','INTEGER NOT NULL DEFAULT 0'],['card_applications','reward_rate_snapshot','REAL NOT NULL DEFAULT 0'],['card_applications','min_limit_snapshot','INTEGER NOT NULL DEFAULT 0'],['card_applications','max_limit_snapshot','INTEGER NOT NULL DEFAULT 0'],
+    ['virtual_cards','product_code',"TEXT NOT NULL DEFAULT 'SILVER'"],['virtual_cards','annual_fee','INTEGER NOT NULL DEFAULT 0'],['virtual_cards','reward_rate','REAL NOT NULL DEFAULT 0']
+  ]) await ensureColumn(env,table,col,def);
+}
+function moneyMinor(value){const n=Math.round(Number(value||0)*100);return Number.isSafeInteger(n)&&n>=0?n:null;}
+function calculateLoanCharges(amountMinor, pricing){let fee=Math.round(amountMinor*Number(pricing.processingRate||0)/100);const min=moneyMinor(pricing.minProcessingFee??0)??0,max=moneyMinor(pricing.maxProcessingFee??999999999)??999999999;fee=Math.max(min,Math.min(max,fee));return {processingFee:fee,fileCharge:moneyMinor(pricing.fileCharge??0)||0,documentationCharge:moneyMinor(pricing.documentationCharge??0)||0,valuationCharge:moneyMinor(pricing.valuationCharge??0)||0};}
+
 async function ensureApplicationTracking(env) {
   await ensureColumn(env, "loan_applications", "application_number", "TEXT");
   await ensureColumn(env, "card_applications", "application_number", "TEXT");
@@ -1598,19 +1633,56 @@ async function route(request, env) {
     return response({application:item,emiSchedule:schedule,card:cardRecord},200,request);
   }
 
+  if (path === "/api/lending-products" && method === "GET") {
+    await ensureLendingProducts(env);
+    const rows=await env.DB.prepare("SELECT product_code,category,display_name,active,pricing_json,version,updated_at FROM lending_products ORDER BY category,product_code").all();
+    return response({products:(rows.results||[]).map(r=>({...r,active:Number(r.active)===1,pricing:JSON.parse(r.pricing_json||'{}')}))},200,request);
+  }
+  if (path === "/api/admin/lending-products" && method === "GET") {
+    if(!isSuperAdmin(user)) return response({error:"Super Admin access required."},403,request);
+    await ensureLendingProducts(env);
+    const rows=await env.DB.prepare("SELECT product_code,category,display_name,active,pricing_json,version,updated_at FROM lending_products ORDER BY category,product_code").all();
+    return response({products:(rows.results||[]).map(r=>({...r,active:Number(r.active)===1,pricing:JSON.parse(r.pricing_json||'{}')}))},200,request);
+  }
+  const productAdminMatch=path.match(/^\/api\/admin\/lending-products\/([A-Z_]+)$/);
+  if(productAdminMatch && method==='PATCH') {
+    if(!isSuperAdmin(user)) return response({error:"Super Admin access required."},403,request);
+    await ensureLendingProducts(env);
+    const code=productAdminMatch[1], current=await env.DB.prepare("SELECT * FROM lending_products WHERE product_code=?").bind(code).first();
+    if(!current) return response({error:"Product not found."},404,request);
+    const d=await body(request), pricing=d.pricing||{};
+    const allowed=current.category==='vehicle_loan'?['processingRate','minProcessingFee','maxProcessingFee','fileCharge','documentationCharge','valuationCharge','maxFinancePercent','minTenure','maxTenure']:['joiningFee','annualFee','rewardRate','minLimit','maxLimit'];
+    for(const key of allowed){if(pricing[key]===undefined) continue;const n=Number(pricing[key]);if(!Number.isFinite(n)||n<0||n>100000000) return response({error:`Invalid pricing value: ${key}`},400,request);}
+    if(current.category==='vehicle_loan' && (Number(pricing.processingRate??0)>20||Number(pricing.maxFinancePercent??0)>100||Number(pricing.minTenure??0)>Number(pricing.maxTenure??0))) return response({error:"Invalid vehicle loan pricing limits."},400,request);
+    if(current.category==='credit_card' && Number(pricing.rewardRate??0)>100) return response({error:"Reward rate cannot exceed 100%."},400,request);
+    const merged={...JSON.parse(current.pricing_json||'{}')};for(const key of allowed)if(pricing[key]!==undefined)merged[key]=Number(pricing[key]);
+    const active=d.active===undefined?Number(current.active):d.active?1:0, version=Number(current.version)+1, json=JSON.stringify(merged);
+    await env.DB.batch([env.DB.prepare("UPDATE lending_products SET pricing_json=?,active=?,version=?,updated_by=?,updated_at=datetime('now') WHERE product_code=? AND version=?").bind(json,active,version,user.id,code,current.version),env.DB.prepare("INSERT INTO product_pricing_history(id,product_code,version,pricing_json,actor_user_id) VALUES(?,?,?,?,?)").bind(uid(),code,version,json,user.id)]);
+    await audit(env,user,'lending_product_pricing_updated','lending_product',code,{version,active,pricing:merged});
+    return response({ok:true,productCode:code,version,active:!!active,pricing:merged},200,request);
+  }
+
   if (method === "POST" && path === "/api/loans") {
+    await ensureLendingProducts(env);
     const d = await body(request), amount = Math.round(Number(d.requestedAmount)*100), tenure = Number(d.tenureMonths);
     if (!Number.isSafeInteger(amount) || amount < 10000 || amount > 500000000 || !Number.isInteger(tenure) || tenure < 1 || tenure > 120 || String(d.purpose||"").trim().length < 3)
       return response({ error: "Enter a valid demo loan amount, tenure (1–120 months), and purpose." }, 400, request);
     const income = Math.max(0, Math.round(Number(d.monthlyIncome||0)*100)), expenses = Math.max(0, Math.round(Number(d.monthlyExpenses||0)*100)), emi = Math.max(0, Math.round(Number(d.existingEmi||0)*100));
+    const productCode=String(d.productCode||'PERSONAL').toUpperCase();
+    let product=null, productPricing={};
+    if(productCode!=='PERSONAL'){product=await env.DB.prepare("SELECT * FROM lending_products WHERE product_code=? AND category='vehicle_loan' AND active=1").bind(productCode).first();if(!product)return response({error:"Selected vehicle loan product is unavailable."},400,request);productPricing=JSON.parse(product.pricing_json||'{}');if(tenure<Number(productPricing.minTenure||1)||tenure>Number(productPricing.maxTenure||120))return response({error:`Choose a tenure between ${productPricing.minTenure} and ${productPricing.maxTenure} months.`},400,request);}
+    const vehiclePrice=moneyMinor(d.vehiclePrice||0)??0, downPayment=moneyMinor(d.downPayment||0)??0;
+    if(product && (vehiclePrice<=0 || downPayment>vehiclePrice || amount>vehiclePrice-downPayment || !Number.isInteger(Number(d.vehicleYear)) || Number(d.vehicleYear)<1990 || Number(d.vehicleYear)>new Date().getFullYear()+1 || String(d.vehicleCondition||'').toLowerCase()!==(productCode.startsWith('NEW_')?'new':'used') || String(d.vehicleMakeModel||'').trim().length<2))return response({error:"Enter valid vehicle details, on-road price, down payment and loan amount."},400,request);
+    if(product && amount>Math.round(vehiclePrice*Number(productPricing.maxFinancePercent||100)/100))return response({error:`This product allows financing up to ${productPricing.maxFinancePercent}% of vehicle price.`},400,request);
     const eligible = Math.max(0, Math.min(amount, Math.round(Math.max(0, income-expenses-emi)*tenure*0.3)));
     await ensureApplicationTracking(env);
+    await ensureLendingProducts(env);
     await ensureColumn(env,"loan_applications","credit_score_snapshot","INTEGER NOT NULL DEFAULT 0");
     const creditSnapshot=await calculateInternalCreditScore(env,user.id);
     const id = uid(), applicationNumber = newApplicationNumber("NB-LN", id);
-    await env.DB.prepare("INSERT INTO loan_applications(id,user_id,requested_amount,tenure_months,purpose,monthly_income,monthly_expenses,existing_emi,eligible_suggestion,application_number,credit_score_snapshot) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
-      .bind(id,user.id,amount,tenure,String(d.purpose).trim(),income,expenses,emi,eligible,applicationNumber,creditSnapshot.score).run();
-    await audit(env,user,"loan_application_submitted","loan_application",id,{applicationNumber});
+    await env.DB.prepare("INSERT INTO loan_applications(id,user_id,requested_amount,tenure_months,purpose,monthly_income,monthly_expenses,existing_emi,eligible_suggestion,application_number,credit_score_snapshot,product_code,vehicle_condition,vehicle_make_model,vehicle_year,vehicle_price,down_payment,pricing_version,processing_rate,documentation_charge,valuation_charge,pricing_snapshot_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+      .bind(id,user.id,amount,tenure,String(d.purpose).trim(),income,expenses,emi,eligible,applicationNumber,creditSnapshot.score,productCode,String(d.vehicleCondition||''),String(d.vehicleMakeModel||'').trim().slice(0,120),Math.max(0,Math.floor(Number(d.vehicleYear||0))),vehiclePrice,downPayment,Number(product?.version||0),Number(productPricing.processingRate||0),moneyMinor(productPricing.documentationCharge||0)||0,moneyMinor(productPricing.valuationCharge||0)||0,JSON.stringify(productPricing)).run();
+    await audit(env,user,"loan_application_submitted","loan_application",id,{applicationNumber,productCode,pricingVersion:Number(product?.version||0),vehicleMakeModel:String(d.vehicleMakeModel||'').trim(),vehiclePrice,downPayment});
     await notify(env,user.id,"Loan application submitted",`Your loan application ${applicationNumber} has been submitted and is awaiting review.`);
     return response({ ok:true, id, applicationNumber, suggestedEligibility: eligible/100, message:"Demo application submitted for review." },201,request);
   }
@@ -1624,11 +1696,16 @@ async function route(request, env) {
   }
   if (method === "POST" && path === "/api/cards") {
     await ensureCardColumns(env);
+    await ensureLendingProducts(env);
     const d = await body(request);
     const income=Math.round(Number(d.monthlyIncome||0)*100), expenses=Math.round(Number(d.monthlyExpenses||0)*100);
     const emi=Math.round(Number(d.existingEmi||0)*100), debt=Math.round(Number(d.existingDebt||0)*100), loanOutstanding=Math.round(Number(d.loanOutstanding||0)*100);
     if (![income,expenses,emi,debt,loanOutstanding].every(n=>Number.isSafeInteger(n)&&n>=0) || income>10000000000 || expenses>10000000000 || emi>10000000000 || debt>100000000000 || loanOutstanding>100000000000 || expenses>income*10)
       return response({error:"Enter valid non-negative financial details."},400,request);
+    const productCode=String(d.productCode||'SILVER').toUpperCase();
+    const product=await env.DB.prepare("SELECT * FROM lending_products WHERE product_code=? AND category='credit_card' AND active=1").bind(productCode).first();
+    if(!product)return response({error:"Selected credit card variant is unavailable."},400,request);
+    const pricing=JSON.parse(product.pricing_json||'{}');
     const monthlySurplus=Math.max(0,income-expenses-emi);
     // Fictional, configurable-style heuristic: 3x monthly surplus, capped at N₹200,000.
     // Existing outstanding informs the risk adjustment; this is not a real credit decision.
@@ -1641,10 +1718,10 @@ async function route(request, env) {
     // The customer is applying for bank assessment rather than requesting a fixed limit,
     // so persist the calculated suggested limit; use the smallest positive minor unit
     // only when the assessment estimate is zero, preserving compatibility with existing D1.
-    const requestedLimit = Math.max(1, suggested);
-    await env.DB.prepare("INSERT INTO card_applications(id,user_id,requested_limit,monthly_income,monthly_expenses,existing_debt,suggested_limit,existing_emi,loan_outstanding,application_number,credit_score_snapshot) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
-      .bind(id,user.id,requestedLimit,income,expenses,debt,suggested,emi,loanOutstanding,applicationNumber,creditSnapshot.score).run();
-    await audit(env,user,"card_application_submitted","card_application",id,{applicationNumber,income,expenses,existingEmi:emi,existingCardDebt:debt,loanOutstanding,suggestedLimit:suggested});
+    const requestedLimit = Math.max(1, Math.min(Number(moneyMinor(pricing.maxLimit)||20000000),Math.max(Number(moneyMinor(pricing.minLimit)||1),suggested)));
+    await env.DB.prepare("INSERT INTO card_applications(id,user_id,requested_limit,monthly_income,monthly_expenses,existing_debt,suggested_limit,existing_emi,loan_outstanding,application_number,credit_score_snapshot,product_code,pricing_version,joining_fee_snapshot,annual_fee_snapshot,reward_rate_snapshot,min_limit_snapshot,max_limit_snapshot) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+      .bind(id,user.id,requestedLimit,income,expenses,debt,suggested,emi,loanOutstanding,applicationNumber,creditSnapshot.score,productCode,Number(product.version),moneyMinor(pricing.joiningFee)||0,moneyMinor(pricing.annualFee)||0,Number(pricing.rewardRate||0),moneyMinor(pricing.minLimit)||0,moneyMinor(pricing.maxLimit)||0).run();
+    await audit(env,user,"card_application_submitted","card_application",id,{applicationNumber,productCode,pricingVersion:Number(product.version),joiningFee:moneyMinor(pricing.joiningFee)||0,annualFee:moneyMinor(pricing.annualFee)||0,income,expenses,existingEmi:emi,existingCardDebt:debt,loanOutstanding,suggestedLimit:suggested});
     await notify(env,user.id,"Credit card application submitted",`Your credit card application ${applicationNumber} has been submitted and is awaiting review.`);
     return response({ok:true,id,applicationNumber,suggestedLimit:suggested/100,message:"Demo card application submitted for bank assessment."},201,request);
   }
@@ -1687,6 +1764,7 @@ async function route(request, env) {
 
   const acceptLoanMatch = path.match(/^\/api\/loans\/([^/]+)\/accept$/);
   if (method === "POST" && acceptLoanMatch) {
+    await ensureLendingProducts(env);
     await env.DB.prepare(`CREATE TABLE IF NOT EXISTS demo_loans (
       id TEXT PRIMARY KEY, application_id TEXT NOT NULL UNIQUE REFERENCES loan_applications(id),
       user_id TEXT NOT NULL REFERENCES users(id), account_id TEXT NOT NULL REFERENCES accounts(id),
@@ -1707,8 +1785,8 @@ async function route(request, env) {
     await ensureColumn(env,"demo_loans","file_charge","INTEGER NOT NULL DEFAULT 0");
     await ensureColumn(env,"demo_loans","net_disbursed","INTEGER NOT NULL DEFAULT 0");
     await ensureBranchOperations(env);
-    const id=uid(), loanNumber=`NVL-${new Date().getFullYear()}-${id.replace(/-/g,'').slice(0,10).toUpperCase()}`, amount=Number(loan.sanctioned_amount), tenure=Number(loan.tenure_months), processingFee=Number(loan.processing_fee||Math.round(amount*0.05)), fileCharge=Number(loan.file_charge||110000), netDisbursement=Number(loan.net_disbursement||amount-processingFee-fileCharge), monthly=Math.floor(amount/tenure), group=uid();
-    if(netDisbursement<=0 || netDisbursement!==amount-processingFee-fileCharge) return response({error:"The approved loan fee calculation is invalid. Please ask the admin to review the offer again."},409,request);
+    const id=uid(), loanNumber=`NVL-${new Date().getFullYear()}-${id.replace(/-/g,'').slice(0,10).toUpperCase()}`, amount=Number(loan.sanctioned_amount), tenure=Number(loan.tenure_months), processingFee=Number(loan.processing_fee||(loan.product_code&&loan.product_code!=='PERSONAL'?0:Math.round(amount*0.05))), fileCharge=Number(loan.file_charge??(loan.product_code&&loan.product_code!=='PERSONAL'?0:110000)), netDisbursement=Number(loan.net_disbursement||amount-processingFee-fileCharge), monthly=Math.floor(amount/tenure), group=uid();
+    if(netDisbursement<=0 || netDisbursement!==amount-processingFee-fileCharge-Number(loan.documentation_charge||0)-Number(loan.valuation_charge||0)) return response({error:"The approved loan fee calculation is invalid. Please ask the admin to review the offer again."},409,request);
     await ensureTreasury(env);
     const treasuryFunds = await env.DB.prepare("SELECT COALESCE(SUM(amount),0) AS balance FROM treasury_ledger").first();
     const availableTreasury = Number(treasuryFunds?.balance || 0);
@@ -1722,12 +1800,15 @@ async function route(request, env) {
       env.DB.prepare("UPDATE loan_applications SET status='disbursed',updated_at=datetime('now') WHERE id=? AND user_id=? AND status='approved'").bind(loan.id,user.id),
       ...schedule.map(s=>env.DB.prepare("INSERT INTO loan_emi_schedule(id,loan_id,application_id,installment_no,due_date,amount) VALUES(?,?,?,?,?,?)").bind(s.id,id,loan.id,s.n,s.due,s.amount))
     ]);
-    await postTreasury(env,user,"loan_disbursement",-netDisbursement,`Net loan disbursement · ${id}`,"demo_loan",id,group);
-    await postTreasury(env,user,"loan_processing_fee",processingFee,`5% demo loan processing fee · ${id}`,"demo_loan",id,group);
-    await postTreasury(env,user,"loan_file_charge",fileCharge,`Demo loan file charge · ${id}`,"demo_loan",id,group);
+    await postTreasury(env,user,"loan_disbursement",-amount,`Gross loan principal disbursement · ${id}`,"demo_loan",id,group);
+    if(processingFee>0) await postTreasury(env,user,"loan_processing_fee",processingFee,`Loan processing fee · ${loan.application_number||loan.id}`,"loan_application",loan.id,group);
+    if(fileCharge>0) await postTreasury(env,user,"loan_file_charge",fileCharge,`Loan file charge · ${loan.application_number||loan.id}`,"loan_application",loan.id,group);
+    if(Number(loan.documentation_charge||0)>0) await postTreasury(env,user,"loan_documentation_charge",Number(loan.documentation_charge),`Loan documentation charge · ${loan.application_number||loan.id}`,"loan_application",loan.id,group);
+    if(Number(loan.valuation_charge||0)>0) await postTreasury(env,user,"loan_valuation_charge",Number(loan.valuation_charge),`Vehicle valuation charge · ${loan.application_number||loan.id}`,"loan_application",loan.id,group);
+
     await notify(env,user.id,"Demo loan activated",`Loan ${loanNumber} disbursed. Sanction: N₹${(amount/100).toFixed(2)}; processing fee: N₹${(processingFee/100).toFixed(2)}; file charge: N₹${(fileCharge/100).toFixed(2)}; net credited: N₹${(netDisbursement/100).toFixed(2)}. Your ${tenure}-month, 0% demo EMI schedule is ready.`);
     await audit(env,user,"demo_loan_disbursed","demo_loan",id,{applicationId:loan.id,applicationNumber:loan.application_number,amount,tenure,processingFee,fileCharge,netDisbursement,interestRate:0});
-    return response({ok:true,loanNumber,message:`Demo loan disbursed. Loan Account Number: ${loanNumber}. Net amount credited: N₹${(netDisbursement/100).toFixed(2)} after 5% processing fee and ₹1,100 file charge. EMI schedule created for ${tenure} months.`},200,request);
+    return response({ok:true,loanNumber,message:`Demo loan disbursed. Loan Account Number: ${loanNumber}. Net amount credited: N₹${(netDisbursement/100).toFixed(2)} after applicable product charges. EMI schedule created for ${tenure} months.`},200,request);
   }
 
   // Public-to-authenticated loan lookup reveals only the minimum details needed to pay a loan.
@@ -2040,29 +2121,36 @@ async function route(request, env) {
       const loan=await env.DB.prepare("SELECT * FROM loan_applications WHERE id=?").bind(loanMatch[1]).first();
       if(!loan) return response({error:"Application not found."},404,request);
       if(status==="approved" && (!Number.isSafeInteger(amount)||amount<100||amount>loan.requested_amount)) return response({error:"Approved amount must be positive and not exceed requested amount."},400,request);
-      const processingFee=status==="approved"?Math.round(amount*0.05):0, fileCharge=status==="approved"?110000:0, netDisbursement=status==="approved"?amount-processingFee-fileCharge:0;
-      if(status==="approved" && netDisbursement<=0) return response({error:"Sanction amount must be greater than the 5% processing fee plus ₹1,100 file charge."},400,request);
+      await ensureLendingProducts(env);
+      const loanProduct=loan.product_code&&loan.product_code!=='PERSONAL'?await env.DB.prepare("SELECT * FROM lending_products WHERE product_code=?").bind(loan.product_code).first():null;
+      const loanPricing=loan.product_code&&loan.product_code!=='PERSONAL'?JSON.parse(loan.pricing_snapshot_json||'{}'): {processingRate:5,minProcessingFee:0,maxProcessingFee:999999999,fileCharge:1100,documentationCharge:0,valuationCharge:0};
+      const charges=status==='approved'?calculateLoanCharges(amount,loanPricing):{processingFee:0,fileCharge:0,documentationCharge:0,valuationCharge:0};
+      const processingFee=charges.processingFee,fileCharge=charges.fileCharge,documentationCharge=charges.documentationCharge,valuationCharge=charges.valuationCharge,totalCharges=processingFee+fileCharge+documentationCharge+valuationCharge,netDisbursement=status==='approved'?amount-totalCharges:0;
+      if(status==='approved' && netDisbursement<=0) return response({error:"Sanction amount must be greater than all applicable loan charges."},400,request);
       await ensureApplicationTracking(env);
-      await env.DB.prepare("UPDATE loan_applications SET status=?,sanctioned_amount=?,processing_fee=?,file_charge=?,net_disbursement=?,admin_note=?,deleted_at=CASE WHEN ? IN ('approved','rejected') THEN COALESCE(deleted_at,datetime('now')) ELSE NULL END,updated_at=datetime('now') WHERE id=?").bind(status,amount,processingFee,fileCharge,netDisbursement,String(d.note||""),status,loan.id).run();
-      await notify(env,loan.user_id,"Loan application update",status==="approved"?`Your application ${loan.application_number||loan.id} is approved. Sanction: N₹${(amount/100).toFixed(2)}; processing fee (5%): N₹${(processingFee/100).toFixed(2)}; file charge: N₹${(fileCharge/100).toFixed(2)}; net disbursement: N₹${(netDisbursement/100).toFixed(2)}. Review and accept the offer to proceed.`:`Your demo loan application status is now: ${status}. ${String(d.note||"")}`);
-      await audit(env,user,"loan_review","loan_application",loan.id,{applicationNumber:loan.application_number,status,amount,processingFee,fileCharge,netDisbursement,note:d.note||""});
-      return response({ok:true,applicationNumber:loan.application_number,processingFee:processingFee/100,fileCharge:fileCharge/100,netDisbursement:netDisbursement/100},200,request);
+      await env.DB.prepare("UPDATE loan_applications SET status=?,sanctioned_amount=?,processing_fee=?,file_charge=?,documentation_charge=?,valuation_charge=?,net_disbursement=?,admin_note=?,deleted_at=CASE WHEN ? IN ('approved','rejected') THEN COALESCE(deleted_at,datetime('now')) ELSE NULL END,updated_at=datetime('now') WHERE id=?").bind(status,amount,processingFee,fileCharge,documentationCharge,valuationCharge,netDisbursement,String(d.note||""),status,loan.id).run();
+      await notify(env,loan.user_id,"Loan application update",status==="approved"?`Your application ${loan.application_number||loan.id} is approved. Sanction: N₹${(amount/100).toFixed(2)}; processing fee (5%): N₹${(processingFee/100).toFixed(2)}; file charge: N₹${(fileCharge/100).toFixed(2)}; documentation: N₹${(documentationCharge/100).toFixed(2)}; valuation: N₹${(valuationCharge/100).toFixed(2)}; net disbursement: N₹${(netDisbursement/100).toFixed(2)}. Review and accept the offer to proceed.`:`Your demo loan application status is now: ${status}. ${String(d.note||"")}`);
+      await audit(env,user,"loan_review","loan_application",loan.id,{applicationNumber:loan.application_number,status,amount,processingFee,fileCharge,documentationCharge,valuationCharge,netDisbursement,note:d.note||""});
+      return response({ok:true,applicationNumber:loan.application_number,processingFee:processingFee/100,fileCharge:fileCharge/100,documentationCharge:documentationCharge/100,valuationCharge:valuationCharge/100,netDisbursement:netDisbursement/100},200,request);
     }
     const cardMatch = path.match(/^\/api\/admin\/cards\/([^/]+)\/review$/);
     if (cardMatch) {
       await ensureCardColumns(env);
+      await ensureLendingProducts(env);
       const status=String(d.status||""), allowed=["need_documents","verified","approved","rejected"];
       if(!allowed.includes(status)) return response({error:"Invalid review status."},400,request);
       const amount=d.sanctionedLimit==null?null:Math.round(Number(d.sanctionedLimit)*100);
       const card=await env.DB.prepare("SELECT * FROM card_applications WHERE id=?").bind(cardMatch[1]).first();
       if(!card) return response({error:"Application not found."},404,request);
-      if(status==="approved"&&(!Number.isSafeInteger(amount)||amount<100||amount>20000000)) return response({error:"Approved limit must be between N₹1 and N₹200,000."},400,request);
+      if(status==="approved"&&(!Number.isSafeInteger(amount)||amount<100||amount>200000000)) return response({error:"Approved limit must be between N₹1 and N₹2,000,000."},400,request);
+      const cardPricing=JSON.parse((await env.DB.prepare("SELECT pricing_json FROM lending_products WHERE product_code=?").bind(card.product_code||'SILVER').first())?.pricing_json||'{}');
+      if(status==='approved' && (amount<Number(card.min_limit_snapshot||moneyMinor(cardPricing.minLimit||0)) || amount>Number(card.max_limit_snapshot||moneyMinor(cardPricing.maxLimit||2000000))))return response({error:"Sanctioned limit is outside the selected card variant's configured range."},400,request);
       await env.DB.prepare("UPDATE card_applications SET status=?,sanctioned_limit=?,admin_note=?,deleted_at=CASE WHEN ? IN ('approved','rejected') THEN COALESCE(deleted_at,datetime('now')) ELSE NULL END,updated_at=datetime('now') WHERE id=?").bind(status,amount,String(d.note||""),status,card.id).run();
       if(status==="approved") {
         const finalLimit = Number(amount);
         const suffix = String(card.id).replace(/[^a-z0-9]/gi,"").slice(-4).toUpperCase().padStart(4,"0");
         const demoHash = await digest(card.id); const demoNumber = "9000" + demoHash.slice(0,12).replace(/[^0-9]/g,"7").padEnd(12,"7") + suffix;
-        await env.DB.prepare("INSERT INTO virtual_cards(id,user_id,masked_number,credit_limit,outstanding,status,activation_pending,demo_number) VALUES(?,?,?,?,0,'active',1,?) ON CONFLICT(id) DO UPDATE SET credit_limit=excluded.credit_limit, status='active', activation_pending=1, demo_number=excluded.demo_number").bind(card.id,card.user_id,`•••• •••• •••• ${suffix}`,finalLimit,demoNumber).run();
+        await env.DB.prepare("INSERT INTO virtual_cards(id,user_id,masked_number,credit_limit,outstanding,status,activation_pending,demo_number,product_code,annual_fee,reward_rate) VALUES(?,?,?,?,0,'active',1,?,?,?,?) ON CONFLICT(id) DO UPDATE SET credit_limit=excluded.credit_limit, status='active', activation_pending=1, demo_number=excluded.demo_number,product_code=excluded.product_code,annual_fee=excluded.annual_fee,reward_rate=excluded.reward_rate").bind(card.id,card.user_id,`•••• •••• •••• ${suffix}`,finalLimit,demoNumber,card.product_code||'SILVER',Number(card.annual_fee_snapshot||0),Number(card.reward_rate_snapshot||0)).run();
       }
       await notify(env,card.user_id,"Virtual card application update",`Your demo card application status is now: ${status}. ${String(d.note||"")}`);
       await audit(env,user,"card_review","card_application",card.id,{status,amount,note:d.note||""});
@@ -2107,16 +2195,17 @@ async function route(request, env) {
     const card = await env.DB.prepare("SELECT * FROM virtual_cards WHERE id=? AND user_id=?").bind(cardActivateMatch[1],user.id).first();
     if (!card) return response({error:"Virtual card not found."},404,request);
     if (card.status === "blocked") return response({error:"Blocked card must be unblocked by an admin."},400,request);
-    const joiningFee=50000;
-    if(Number(card.credit_limit)<joiningFee) return response({error:"Approved card limit must be at least N₹500 to cover the demo joining fee."},400,request);
+    await ensureLendingProducts(env);
+    const joiningFee=Number((await env.DB.prepare("SELECT joining_fee_snapshot FROM card_applications WHERE id=? AND user_id=?").bind(card.id,user.id).first())?.joining_fee_snapshot || 49900);
+    if(Number(card.credit_limit)<joiningFee) return response({error:"Approved card limit must cover its joining fee."},400,request);
     await ensureCardTransactions(env);
     const feeGroup=uid();
     const activated=await env.DB.prepare("UPDATE virtual_cards SET status='active',activation_pending=0,outstanding=outstanding+? WHERE id=? AND user_id=? AND status='active' AND activation_pending=1 AND credit_limit-outstanding>=?").bind(joiningFee,card.id,user.id,joiningFee).run();
     if(!Number(activated.meta?.changes||0)) return response({error:"Card could not be activated safely. Refresh and check its status/available limit."},409,request);
-    await env.DB.prepare("INSERT INTO card_transactions(id,card_id,user_id,transaction_group,type,amount,description) VALUES(?,?,?,?,?,?,?)").bind(uid(),card.id,user.id,feeGroup,"joining_fee",joiningFee,"Nova Rewards Card joining fee (N₹500)").run();
-    await postTreasury(env,user,"card_joining_fee",joiningFee,"N₹500 demo card joining fee","virtual_card",card.id,feeGroup);
+    await env.DB.prepare("INSERT INTO card_transactions(id,card_id,user_id,transaction_group,type,amount,description) VALUES(?,?,?,?,?,?,?)").bind(uid(),card.id,user.id,feeGroup,"joining_fee",joiningFee,`NovaBank ${card.product_code||"Credit"} Card joining fee`).run();
+    await postTreasury(env,user,"card_joining_fee",joiningFee,`N₹${(joiningFee/100).toFixed(2)} demo card joining fee`,"virtual_card",card.id,feeGroup);
     await audit(env,user,"demo_card_activated","virtual_card",card.id,{joiningFee});
-    return response({ok:true,message:"Demo card activated. N₹500 joining fee added to card outstanding.",joiningFee:500},200,request);
+    return response({ok:true,message:`Demo card activated. N₹${(joiningFee/100).toFixed(2)} joining fee added to card outstanding.`,joiningFee:joiningFee/100},200,request);
   }
   const cardBlockMatch = path.match(/^\/api\/cards\/([^/]+)\/block$/);
   if (method === "POST" && cardBlockMatch) {
