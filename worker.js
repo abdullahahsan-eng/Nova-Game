@@ -1001,6 +1001,25 @@ async function route(request, env) {
       : await env.DB.prepare("SELECT * FROM product_closure_requests WHERE user_id=? AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 100").bind(user.id).all();
     return response({requests:rows.results||[]},200,request);
   }
+  const loanStatementMatch=path.match(/^\/api\/loans\/([^/]+)\/statement$/);
+  if(method==='GET' && loanStatementMatch){
+    const loan=await env.DB.prepare("SELECT * FROM demo_loans WHERE id=? AND user_id=?").bind(loanStatementMatch[1],user.id).first();
+    if(!loan) return response({error:"Loan not found."},404,request);
+    const [payments,schedule,transactions]=await Promise.all([
+      env.DB.prepare("SELECT id,amount,reference,payment_method,allocations_json,created_at FROM loan_payment_records WHERE loan_id=? ORDER BY created_at DESC LIMIT 250").bind(loan.id).all(),
+      env.DB.prepare("SELECT installment_no,due_date,amount,paid_amount,status,paid_at FROM loan_emi_schedule WHERE loan_id=? ORDER BY installment_no").bind(loan.id).all(),
+      env.DB.prepare("SELECT id,type,amount,description,created_at,transaction_group FROM ledger WHERE account_id=? AND (description LIKE ? OR type LIKE '%loan%') ORDER BY created_at DESC LIMIT 250").bind(loan.account_id,`%${loan.loan_number}%`).all()
+    ]);
+    return response({loan,payments:payments.results||[],schedule:schedule.results||[],transactions:transactions.results||[]},200,request);
+  }
+  const foreclosureQuoteMatch=path.match(/^\/api\/loans\/([^/]+)\/foreclosure-quote$/);
+  if(method==='GET' && foreclosureQuoteMatch){
+    const loan=await env.DB.prepare("SELECT id,loan_number,principal_amount,outstanding_amount,remaining_months,status,updated_at FROM demo_loans WHERE id=? AND user_id=?").bind(foreclosureQuoteMatch[1],user.id).first();
+    if(!loan) return response({error:"Loan not found."},404,request);
+    if(!['active','closure_pending'].includes(loan.status)) return response({error:"Foreclosure quote is available only for active loans."},409,request);
+    const principal=Number(loan.outstanding_amount||0);
+    return response({quote:{loanId:loan.id,loanNumber:loan.loan_number,outstandingPrincipal:principal,foreclosureCharges:0,otherCharges:0,totalPayable:principal,currency:"NRU",validForMinutes:15,generatedAt:new Date().toISOString(),note:"Simulator quote only. No additional foreclosure charge is configured for this loan."}},200,request);
+  }
   const loanClosure = path.match(/^\/api\/loans\/([^/]+)\/closure-request$/);
   if (method === "POST" && loanClosure) {
     const loan = await env.DB.prepare("SELECT * FROM demo_loans WHERE id=? AND user_id=? AND status='active'").bind(loanClosure[1],user.id).first();
@@ -1652,11 +1671,29 @@ async function route(request, env) {
       amount INTEGER NOT NULL CHECK(amount>0), transaction_group TEXT NOT NULL UNIQUE,
       created_at TEXT NOT NULL DEFAULT (datetime('now')), UNIQUE(card_id,billing_year)
     )`).run();
+    await env.DB.prepare(`CREATE TABLE IF NOT EXISTS card_annual_fee_waivers (
+      id TEXT PRIMARY KEY, card_id TEXT NOT NULL REFERENCES virtual_cards(id), billing_year INTEGER NOT NULL,
+      spend_amount INTEGER NOT NULL DEFAULT 0, threshold_amount INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')), UNIQUE(card_id,billing_year)
+    )`).run();
     const year=new Date().getUTCFullYear();
     const cards=await env.DB.prepare(`SELECT * FROM virtual_cards WHERE status IN ('active','blocked') AND activation_pending=0 AND annual_fee>0 AND date(created_at,'+1 year')<=date('now')`).all();
     let billed=0,total=0,skipped=0;
     for(const card of (cards.results||[])){
       const amount=Number(card.annual_fee); if(!Number.isSafeInteger(amount)||amount<=0){skipped++;continue;}
+      const product=await env.DB.prepare("SELECT pricing_json FROM lending_products WHERE product_code=? AND category='credit_card'").bind(card.product_code||'').first().catch(()=>null);
+      const waiverThreshold=Math.round(Number(JSON.parse(product?.pricing_json||'{}').waiveAnnualFeeSpend||0)*100);
+      if(waiverThreshold>0){
+        const spend=await env.DB.prepare("SELECT COALESCE(SUM(amount),0) AS total FROM card_transactions WHERE card_id=? AND type='purchase' AND date(created_at)>=date('now','-365 days')").bind(card.id).first();
+        const spendAmount=Number(spend?.total||0);
+        if(spendAmount>=waiverThreshold){
+          const waiverId=uid();
+          const waived=await env.DB.prepare("INSERT OR IGNORE INTO card_annual_fee_waivers(id,card_id,billing_year,spend_amount,threshold_amount) VALUES(?,?,?,?,?)").bind(waiverId,card.id,year,spendAmount,waiverThreshold).run();
+          if(Number(waived.meta?.changes||0)){skipped++;await audit(env,user,'card_annual_fee_waived','virtual_card',card.id,{billingYear:year,spendAmount,thresholdAmount:waiverThreshold});await notify(env,card.user_id,'Annual fee waived',`Your annual card fee was waived because trailing 12-month eligible purchases met the N₹${(waiverThreshold/100).toFixed(2)} threshold.`);}
+          else skipped++;
+          continue;
+        }
+      }
       const group=uid(), billId=uid();
       const results=await env.DB.batch([
         env.DB.prepare("INSERT OR IGNORE INTO card_annual_fee_billing(id,card_id,billing_year,amount,transaction_group) VALUES(?,?,?,?,?)").bind(billId,card.id,year,amount,group),
@@ -1676,7 +1713,7 @@ async function route(request, env) {
     const code=productAdminMatch[1], current=await env.DB.prepare("SELECT * FROM lending_products WHERE product_code=?").bind(code).first();
     if(!current) return response({error:"Product not found."},404,request);
     const d=await body(request), pricing=d.pricing||{};
-    const allowed=current.category==='vehicle_loan'?['processingRate','minProcessingFee','maxProcessingFee','fileCharge','documentationCharge','valuationCharge','maxFinancePercent','minTenure','maxTenure']:['joiningFee','annualFee','rewardRate','minLimit','maxLimit'];
+    const allowed=current.category==='vehicle_loan'?['processingRate','minProcessingFee','maxProcessingFee','fileCharge','documentationCharge','valuationCharge','maxFinancePercent','minTenure','maxTenure']:['joiningFee','annualFee','waiveAnnualFeeSpend','rewardRate','minLimit','maxLimit'];
     for(const key of allowed){if(pricing[key]===undefined) continue;const n=Number(pricing[key]);if(!Number.isFinite(n)||n<0||n>100000000) return response({error:`Invalid pricing value: ${key}`},400,request);}
     if(current.category==='vehicle_loan' && (Number(pricing.processingRate??0)>20||Number(pricing.maxFinancePercent??0)>100||Number(pricing.minTenure??0)>Number(pricing.maxTenure??0))) return response({error:"Invalid vehicle loan pricing limits."},400,request);
     if(current.category==='credit_card' && Number(pricing.rewardRate??0)>100) return response({error:"Reward rate cannot exceed 100%."},400,request);
