@@ -101,3 +101,24 @@
 - Added additive `transaction_refunds` table to migration 001. Worker also creates it lazily and adds the subscription idempotency column/index.
 - Scope note: refund UI currently lists and processes the supported ledger types above. Loan/card repayment and card-bill reversals are deliberately not offered until linked product-balance reversal logic is implemented and tested.
 - Validation completed locally: JavaScript syntax checks and SQLite additive migration smoke test. Live Cloudflare Worker/D1 deployment and end-to-end concurrent transaction tests remain outstanding.
+
+
+## v11.0 — Vehicle loan and card product foundation (Dec 2026)
+- Added an additive, versioned lending product catalogue for New/Used Car and Bike loans plus Silver, Platinum, Signature and Infinite cards.
+- Added Super Admin pricing editor with validation, active/inactive controls, audit events and immutable pricing history.
+- Added vehicle details and product selection to customer loan applications; product-specific tenure, vehicle condition, down-payment and maximum-finance checks run server-side.
+- Added card variant selection and application-time snapshots for joining fee, annual fee, rewards and limit bands. Card joining fee now follows the approved variant snapshot at activation.
+- Loan applications retain a pricing snapshot; vehicle-loan processing, file, documentation and valuation charges are calculated at approval and withheld from net disbursement. Treasury records gross principal outflow and fee revenue separately.
+- Existing personal/demo loan defaults and legacy card applications retain backward-compatible fallback handling.
+- All schema changes are additive and worker migration is guarded with PRAGMA-based column checks. No live D1 changes are performed by this source patch.
+- Follow-up scope still required: annual card fee billing/waivers, full customer-facing fee disclosure and card/loan servicing refinements.
+
+
+## v11.1.0 — Card & Loan Servicing
+
+- Added Super Admin annual credit-card fee billing for eligible cards after the first anniversary. A unique card/year record makes repeat runs idempotent. Annual fees post to card outstanding, card transaction history, Treasury and audit history.
+- Added customer principal part-payment for active demo loans. Part-payments debit the linked account, create a ledger/payment record, reduce principal outstanding and recalculate remaining scheduled demo installments.
+- Added customer portal action for principal part-payment and Super Admin action to run due annual card fees.
+- Updated sanction advice and approved-loan fee display to show saved processing rate, file, documentation and valuation charges.
+- Added additive migration `003_card_annual_fee_billing.sql`. No existing customer, account, card, loan or transaction rows are deleted or reset.
+- Simulator only: no real credit, money, interest or regulated banking service is provided.

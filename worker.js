@@ -259,7 +259,7 @@ async function reconcileZeroCardOutstanding(env, userId = null) {
   const sql = `UPDATE virtual_cards AS c
     SET outstanding = (
       SELECT MAX(0, COALESCE(SUM(CASE
-        WHEN t.type IN ('joining_fee','purchase','funded_transfer','transfer_fee') THEN t.amount
+        WHEN t.type IN ('joining_fee','annual_fee','purchase','funded_transfer','transfer_fee') THEN t.amount
         WHEN t.type IN ('repayment','bill_payment') THEN -t.amount
         ELSE 0 END),0))
       FROM card_transactions t WHERE t.card_id=c.id
@@ -267,7 +267,7 @@ async function reconcileZeroCardOutstanding(env, userId = null) {
     WHERE c.outstanding=0 ${scope}
       AND EXISTS (SELECT 1 FROM card_transactions t WHERE t.card_id=c.id)
       AND (SELECT COALESCE(SUM(CASE
-        WHEN t.type IN ('joining_fee','purchase','funded_transfer','transfer_fee') THEN t.amount
+        WHEN t.type IN ('joining_fee','annual_fee','purchase','funded_transfer','transfer_fee') THEN t.amount
         WHEN t.type IN ('repayment','bill_payment') THEN -t.amount
         ELSE 0 END),0) FROM card_transactions t WHERE t.card_id=c.id) > 0`;
   if (userId) await env.DB.prepare(sql).bind(userId).run();
@@ -983,7 +983,7 @@ async function route(request, env) {
     path==='/api/transfer' || path==='/api/quickpay/transfer' || path==='/api/quickpay/beneficiaries' || path==='/api/loans' || path==='/api/cards' || path==='/api/card-bill/pay' ||
     path==='/api/account-closure-requests' || path==='/api/password-recovery' ||
     /^\/api\/cards\/[^/]+\/(purchase|repay|activate|control-request)$/.test(path) ||
-    /^\/api\/loans\/[^/]+\/(accept|repay|closure-request)$/.test(path) || /^\/api\/cards\/[^/]+\/closure-request$/.test(path)
+    /^\/api\/loans\/[^/]+\/(accept|repay|part-payment|closure-request)$/.test(path) || /^\/api\/cards\/[^/]+\/closure-request$/.test(path)
   )) return response({error:'Staff accounts cannot perform customer banking actions.'},403,request);
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS product_closure_requests (
     id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), product_type TEXT NOT NULL CHECK(product_type IN ('loan','card')),
@@ -1262,7 +1262,7 @@ async function route(request, env) {
     await ensureTreasury(env);
     const account=await env.DB.prepare("SELECT * FROM treasury_accounts WHERE id='nova-treasury-main'").first();
     const rows=await env.DB.prepare("SELECT * FROM treasury_ledger ORDER BY created_at DESC LIMIT 500").all();
-    const totals=await env.DB.prepare("SELECT COALESCE(SUM(CASE WHEN amount>0 THEN amount ELSE 0 END),0) AS inflow,COALESCE(SUM(CASE WHEN amount<0 THEN -amount ELSE 0 END),0) AS outflow,COALESCE(SUM(amount),0) AS balance,COUNT(*) AS entries,COALESCE(SUM(CASE WHEN type IN ('loan_processing_fee','loan_file_charge','card_joining_fee','credit_card_transfer_fee','merchant_commission','subscription_revenue','quickpay_transfer_fee','service_fee') THEN amount ELSE 0 END),0) AS revenue FROM treasury_ledger").first();
+    const totals=await env.DB.prepare("SELECT COALESCE(SUM(CASE WHEN amount>0 THEN amount ELSE 0 END),0) AS inflow,COALESCE(SUM(CASE WHEN amount<0 THEN -amount ELSE 0 END),0) AS outflow,COALESCE(SUM(amount),0) AS balance,COUNT(*) AS entries,COALESCE(SUM(CASE WHEN type IN ('loan_processing_fee','loan_file_charge','card_joining_fee','card_annual_fee','credit_card_transfer_fee','merchant_commission','subscription_revenue','quickpay_transfer_fee','service_fee') THEN amount ELSE 0 END),0) AS revenue FROM treasury_ledger").first();
     const breakdown=await env.DB.prepare("SELECT type,COALESCE(SUM(amount),0) AS amount,COUNT(*) AS entries FROM treasury_ledger GROUP BY type ORDER BY ABS(SUM(amount)) DESC").all();
     account.current_balance=Number(totals?.balance||0);
     return response({account,transactions:rows.results||[],totals:totals||{},breakdown:breakdown.results||[]},200,request);
@@ -1644,6 +1644,31 @@ async function route(request, env) {
     const rows=await env.DB.prepare("SELECT product_code,category,display_name,active,pricing_json,version,updated_at FROM lending_products ORDER BY category,product_code").all();
     return response({products:(rows.results||[]).map(r=>({...r,active:Number(r.active)===1,pricing:JSON.parse(r.pricing_json||'{}')}))},200,request);
   }
+  if (path === "/api/admin/cards/annual-fees/run" && method === "POST") {
+    if(!isSuperAdmin(user)) return response({error:"Super Admin access required."},403,request);
+    await ensureCardColumns(env); await ensureCardTransactions(env); await ensureTreasury(env);
+    await env.DB.prepare(`CREATE TABLE IF NOT EXISTS card_annual_fee_billing (
+      id TEXT PRIMARY KEY, card_id TEXT NOT NULL REFERENCES virtual_cards(id), billing_year INTEGER NOT NULL,
+      amount INTEGER NOT NULL CHECK(amount>0), transaction_group TEXT NOT NULL UNIQUE,
+      created_at TEXT NOT NULL DEFAULT (datetime('now')), UNIQUE(card_id,billing_year)
+    )`).run();
+    const year=new Date().getUTCFullYear();
+    const cards=await env.DB.prepare(`SELECT * FROM virtual_cards WHERE status IN ('active','blocked') AND activation_pending=0 AND annual_fee>0 AND date(created_at,'+1 year')<=date('now')`).all();
+    let billed=0,total=0,skipped=0;
+    for(const card of (cards.results||[])){
+      const amount=Number(card.annual_fee); if(!Number.isSafeInteger(amount)||amount<=0){skipped++;continue;}
+      const group=uid(), billId=uid();
+      const results=await env.DB.batch([
+        env.DB.prepare("INSERT OR IGNORE INTO card_annual_fee_billing(id,card_id,billing_year,amount,transaction_group) VALUES(?,?,?,?,?)").bind(billId,card.id,year,amount,group),
+        env.DB.prepare("UPDATE virtual_cards SET outstanding=outstanding+? WHERE id=? AND EXISTS(SELECT 1 FROM card_annual_fee_billing WHERE card_id=? AND billing_year=? AND transaction_group=?) AND NOT EXISTS(SELECT 1 FROM card_transactions WHERE transaction_group=? AND type='annual_fee')").bind(amount,card.id,card.id,year,group,group),
+        env.DB.prepare("INSERT INTO card_transactions(id,card_id,user_id,transaction_group,type,amount,description) SELECT ?,?,?,?,'annual_fee',?,? WHERE EXISTS(SELECT 1 FROM card_annual_fee_billing WHERE card_id=? AND billing_year=? AND transaction_group=?) AND NOT EXISTS(SELECT 1 FROM card_transactions WHERE card_id=? AND type='annual_fee' AND transaction_group=?)").bind(uid(),card.id,card.user_id,group,amount,`NovaBank ${card.product_code||'Credit'} Card annual fee · ${year}`,card.id,year,group,card.id,group)
+      ]);
+      const created=Number(results?.[0]?.meta?.changes||0);
+      if(created){billed++;total+=amount;await postTreasury(env,user,'card_annual_fee',amount,`Annual fee for ${card.masked_number} · ${year}`,'virtual_card',card.id,group);await notify(env,card.user_id,'Credit card annual fee posted',`N₹${(amount/100).toFixed(2)} annual fee has been added to your ${card.product_code||'credit'} card outstanding.`);await audit(env,user,'card_annual_fee_billed','virtual_card',card.id,{billingYear:year,amount,transactionGroup:group});}
+      else skipped++;
+    }
+    return response({ok:true,billingYear:year,billed,skipped,totalAmount:total,message:`Annual fee run completed. ${billed} card(s) billed; ${skipped} skipped. Total N₹${(total/100).toFixed(2)}.`},200,request);
+  }
   const productAdminMatch=path.match(/^\/api\/admin\/lending-products\/([A-Z_]+)$/);
   if(productAdminMatch && method==='PATCH') {
     if(!isSuperAdmin(user)) return response({error:"Super Admin access required."},403,request);
@@ -1870,6 +1895,37 @@ async function route(request, env) {
     await notify(env,loan.user_id,'Loan payment received',`A payment of NVR ${(amount/100).toFixed(2)} was received for loan ${loan.loan_number}. Remaining outstanding: NVR ${(outstanding/100).toFixed(2)}.`);
     await audit(env,user,'loan_payment_received','demo_loan',loan.id,{loanNumber:loan.loan_number,amount,paymentMethod:methodType,payerUserId:payerAccount?.owner_id||null,reference,allocations});
     return response({ok:true,reference,loanNumber:loan.loan_number,outstanding,message:`Loan payment received. Reference: ${reference}. Remaining outstanding: NVR ${(outstanding/100).toFixed(2)}.`},200,request);
+  }
+
+  const partPaymentMatch=path.match(/^\/api\/loans\/([^/]+)\/part-payment$/);
+  if(method==='POST' && partPaymentMatch){
+    await ensureBranchOperations(env); await ensureTreasury(env);
+    if(STAFF_ROLES.has(staffRole(user))) return response({error:'Staff accounts cannot perform customer banking actions.'},403,request);
+    const d=await body(request), loan=await env.DB.prepare("SELECT * FROM demo_loans WHERE id=? AND user_id=? AND status='active'").bind(partPaymentMatch[1],user.id).first();
+    if(!loan) return response({error:'Active demo loan not found.'},404,request);
+    const amount=Math.round(Number(d.amount||0)*100), idem=String(d.idempotencyKey||'');
+    if(!Number.isSafeInteger(amount)||amount<100||amount>=Number(loan.outstanding_amount)) return response({error:'Enter a part-payment amount of at least N₹1 and less than the full outstanding.'},400,request);
+    if(!/^[A-Za-z0-9._:-]{16,100}$/.test(idem)) return response({error:'Payment reference is missing. Refresh and retry.'},400,request);
+    const prior=await env.DB.prepare('SELECT reference,amount FROM loan_payment_records WHERE idempotency_key=?').bind(idem).first();
+    if(prior) return response({ok:true,alreadyProcessed:true,reference:prior.reference,message:'This part-payment was already recorded; no duplicate debit was made.'},200,request);
+    const account=await env.DB.prepare("SELECT * FROM accounts WHERE id=? AND user_id=? AND status='active'").bind(loan.account_id,user.id).first();
+    if(!account||Number(account.balance)<amount) return response({error:'Insufficient available demo account balance.'},409,request);
+    const before=Number(loan.outstanding_amount),after=before-amount,group=uid(),paymentId=uid(),reference=`NVP-${crypto.randomUUID().replace(/-/g,'').slice(0,16).toUpperCase()}`;
+    const pending=(await env.DB.prepare("SELECT id,amount,paid_amount FROM loan_emi_schedule WHERE loan_id=? AND status='pending' ORDER BY installment_no").bind(loan.id).all()).results||[];
+    const newEmi=pending.length?Math.ceil(after/pending.length):Number(loan.monthly_payment);
+    const ops=[
+      env.DB.prepare("UPDATE accounts SET balance=balance-? WHERE id=? AND user_id=? AND status='active' AND balance>=?").bind(amount,account.id,user.id,amount),
+      env.DB.prepare("INSERT INTO ledger(id,account_id,transaction_group,type,amount,balance_after,description) SELECT ?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM accounts WHERE id=? AND balance=?)").bind(uid(),account.id,group,'loan_repayment',amount,Number(account.balance)-amount,`Loan principal part-payment · ${loan.loan_number}`,account.id,Number(account.balance)-amount),
+      env.DB.prepare("UPDATE demo_loans SET outstanding_amount=?,monthly_payment=?,updated_at=datetime('now') WHERE id=? AND user_id=? AND status='active' AND outstanding_amount=? AND EXISTS(SELECT 1 FROM ledger WHERE transaction_group=? AND type='loan_repayment')").bind(after,newEmi,loan.id,user.id,before,group),
+      env.DB.prepare("INSERT INTO loan_payment_records(id,idempotency_key,loan_id,loan_number,borrower_user_id,payer_user_id,payer_account_id,payment_method,amount,reference,actor_user_id,allocations_json) SELECT ?,?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM demo_loans WHERE id=? AND outstanding_amount=?)").bind(paymentId,idem,loan.id,loan.loan_number,user.id,user.id,account.id,'account',amount,reference,user.id,JSON.stringify([{type:'principal_part_payment',amount}]),loan.id,after)
+    ];
+    for(let i=0;i<pending.length;i++){const remaining=after-newEmi*i;const installment=Math.max(100,Math.min(newEmi,remaining));ops.push(env.DB.prepare("UPDATE loan_emi_schedule SET amount=paid_amount+?,status='pending' WHERE id=? AND status='pending' AND EXISTS(SELECT 1 FROM demo_loans WHERE id=? AND outstanding_amount=?)").bind(installment,pending[i].id,loan.id,after));}
+    const results=await env.DB.batch(ops);
+    if(!Number(results?.[0]?.meta?.changes||0)||!Number(results?.[2]?.meta?.changes||0)) return response({error:'Part-payment could not be completed safely. Refresh and retry.'},409,request);
+    await postTreasury(env,user,'loan_repayment',amount,`Loan principal part-payment · ${loan.loan_number}`,'loan_payment',paymentId,group);
+    await notify(env,user.id,'Loan part-payment received',`N₹${(amount/100).toFixed(2)} part-payment received for ${loan.loan_number}. New outstanding: N₹${(after/100).toFixed(2)}.`);
+    await audit(env,user,'loan_principal_part_payment','demo_loan',loan.id,{amount,before,after,newMonthlyPayment:newEmi,reference});
+    return response({ok:true,reference,outstanding:after,monthlyPayment:newEmi,message:`Part-payment received. New outstanding N₹${(after/100).toFixed(2)}; revised demo EMI N₹${(newEmi/100).toFixed(2)}.`},200,request);
   }
 
   // Branch Counter: account lookup, cash deposit/withdrawal and credit-card collection.

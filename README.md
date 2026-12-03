@@ -49,3 +49,10 @@ JavaScript syntax checks and local SQLite migration/workflow smoke tests passed.
 
 ### Refund Management & payment confirmations (draft patch)
 The Super Admin portal now includes a Refund Management tab for full or partial refunds against supported debit entries. Refunds are recorded as separate ledger/audit entries; source transactions are never deleted. Customer payment flows show a full-screen confirmation after a successful API response. Before production deployment, take a D1 backup, test on a cloned D1 database, and run concurrency and reversal regression tests. The refund module currently supports account transfers, Credit Intelligence subscriptions, and QuickPay fee entries; it intentionally excludes loan/card repayments and card-bill reversal until their linked product accounting is implemented.
+
+
+### v11.1 Card & Loan Servicing
+- Apply migration `migrations/003_card_annual_fee_billing.sql` after the existing v11.0 migrations.
+- Super Admin → Products & Pricing → **Run due annual card fees**. Only active/blocked cards past their first anniversary with a positive annual fee are considered; each card is billed at most once per calendar year.
+- Customers can make a principal part-payment from Cards & Loans. The simulator recalculates the remaining 0% demo installment schedule.
+- Take a D1 backup before applying migrations. Never reset production D1 or rerun `schema.sql` over an existing production database.
