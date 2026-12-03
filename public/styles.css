@@ -106,3 +106,22 @@ body.customer-session #dashboard { display:block; }
 
 /* NovaBank full-screen payment confirmation */
 .nova-payment-overlay{position:fixed;inset:0;z-index:10000;background:rgba(2,10,18,.88);backdrop-filter:blur(10px);display:none;align-items:center;justify-content:center;padding:18px}.nova-payment-overlay.show{display:flex}.nova-payment-card{position:relative;width:min(560px,100%);max-height:92vh;overflow:auto;background:linear-gradient(160deg,#10283a,#091722);border:1px solid rgba(76,220,177,.35);border-radius:24px;padding:34px;color:#edf7ff;text-align:center;box-shadow:0 30px 100px rgba(0,0,0,.5)}.nova-payment-close{position:absolute;right:16px;top:12px;border:0;background:transparent;color:#b8cbd8;font-size:30px;cursor:pointer}.nova-payment-check{width:76px;height:76px;border-radius:50%;margin:4px auto 18px;display:grid;place-items:center;background:rgba(69,220,169,.13);border:2px solid #45dca9;color:#45dca9;font-size:42px}.nova-payment-kicker{letter-spacing:.18em;color:#45dca9;font-size:11px;font-weight:800}.nova-payment-card h2{font-size:28px;margin:8px 0}.nova-payment-subtitle{color:#a9bdcb}.nova-payment-amount{display:block;font-size:34px;margin:24px 0;color:#fff}.nova-payment-details{border-top:1px solid #294355;border-bottom:1px solid #294355;text-align:left;margin:20px 0;padding:8px 0}.nova-payment-details div{display:flex;justify-content:space-between;gap:12px;padding:10px 0;font-size:13px}.nova-payment-details span{color:#9fb4c2}.nova-payment-actions{display:flex;gap:10px}.nova-payment-actions button{flex:1;padding:13px;border-radius:12px;border:1px solid #3c6275;background:#15364a;color:#fff;font-weight:700;cursor:pointer}.nova-payment-actions button:last-child{background:#39c99b;color:#06251c;border-color:#39c99b}.nova-payment-disclaimer{font-size:10px;color:#8098a8;margin-top:18px}@media print{body>*:not(#novaPaymentSuccess){display:none!important}.nova-payment-overlay{display:flex!important;position:static;background:#fff;padding:0}.nova-payment-card{box-shadow:none;color:#111;background:#fff;border:0}.nova-payment-close,.nova-payment-actions{display:none!important}}
+
+
+/* v12.0.0 – separate customer card and loan dashboards */
+.dashboard-metric-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:12px;margin:16px 0 20px}
+.dashboard-metric-grid article{background:var(--panel-soft,rgba(255,255,255,.035));border:1px solid var(--border,rgba(255,255,255,.1));border-radius:14px;padding:14px;min-width:0}
+.dashboard-metric-grid small{display:block;color:var(--muted);font-size:.78rem;margin-bottom:7px}
+.dashboard-metric-grid b{font-size:1.05rem;overflow-wrap:anywhere}
+.emi-progress-card{border:1px solid var(--border,rgba(255,255,255,.12));background:rgba(255,255,255,.025);border-radius:13px;padding:13px;margin:14px 0}
+.emi-progress-heading,.emi-progress-meta{display:flex;justify-content:space-between;align-items:center;gap:12px}
+.emi-progress-heading{font-size:.88rem;margin-bottom:10px}
+.emi-progress-heading strong{color:#72d8b5}
+.emi-progress-track{height:9px;border-radius:99px;background:rgba(255,255,255,.1);overflow:hidden}
+.emi-progress-track span{display:block;height:100%;background:#16a783;border-radius:99px}
+.emi-progress-meta{font-size:.75rem;color:var(--muted);margin-top:8px}
+.emi-schedule-details{margin-top:12px;border-top:1px solid var(--border,rgba(255,255,255,.1));padding-top:10px}
+.emi-schedule-details summary{cursor:pointer;color:var(--muted);font-size:.8rem}
+.credit-suite-customer-tools,.document-centre{border:1px solid var(--border,rgba(255,255,255,.12));border-radius:14px;padding:16px;margin-top:18px}
+.credit-suite-customer-tools h4,.document-centre h4{margin:0 0 8px}
+@media(max-width:640px){.dashboard-metric-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.emi-progress-heading{align-items:flex-start;flex-direction:column}}
