@@ -1012,6 +1012,15 @@ async function route(request, env) {
     ]);
     return response({loan,payments:payments.results||[],schedule:schedule.results||[],transactions:transactions.results||[]},200,request);
   }
+  const loanCertificateMatch=path.match(/^\/api\/loans\/([^/]+)\/closure-certificate$/);
+  if(method==='GET' && loanCertificateMatch){
+    const loan=await env.DB.prepare("SELECT id,loan_number,principal_amount,outstanding_amount,status,updated_at,account_id,application_id FROM demo_loans WHERE id=? AND user_id=?").bind(loanCertificateMatch[1],user.id).first();
+    if(!loan) return response({error:"Loan not found."},404,request);
+    if(loan.status!=='closed' || Number(loan.outstanding_amount)!==0) return response({error:"Closure certificate is available only after the loan is fully closed."},409,request);
+    const closure=await env.DB.prepare("SELECT id,amount_paid,reviewed_at,reviewed_by,admin_note FROM product_closure_requests WHERE product_type='loan' AND product_id=? AND user_id=? AND status='approved' ORDER BY reviewed_at DESC LIMIT 1").bind(loan.id,user.id).first();
+    const payments=await env.DB.prepare("SELECT COALESCE(SUM(amount),0) AS total_paid,COUNT(*) AS payment_count FROM loan_payment_records WHERE loan_id=?").bind(loan.id).first();
+    return response({certificate:{certificateNumber:`NLC-${String(loan.loan_number||loan.id).replace(/[^A-Za-z0-9]/g,'').slice(-16).toUpperCase()}`,loanNumber:loan.loan_number,principalAmount:loan.principal_amount,totalRecordedPayments:Number(payments?.total_paid||0),paymentCount:Number(payments?.payment_count||0),outstandingAmount:0,status:'closed',closedAt:closure?.reviewed_at||loan.updated_at,issuedAt:new Date().toISOString(),note:'NovaBank fictional banking simulator certificate; not a real financial institution document.'}},200,request);
+  }
   const foreclosureQuoteMatch=path.match(/^\/api\/loans\/([^/]+)\/foreclosure-quote$/);
   if(method==='GET' && foreclosureQuoteMatch){
     const loan=await env.DB.prepare("SELECT id,loan_number,principal_amount,outstanding_amount,remaining_months,status,updated_at FROM demo_loans WHERE id=? AND user_id=?").bind(foreclosureQuoteMatch[1],user.id).first();
@@ -1949,20 +1958,34 @@ async function route(request, env) {
     if(!account||Number(account.balance)<amount) return response({error:'Insufficient available demo account balance.'},409,request);
     const before=Number(loan.outstanding_amount),after=before-amount,group=uid(),paymentId=uid(),reference=`NVP-${crypto.randomUUID().replace(/-/g,'').slice(0,16).toUpperCase()}`;
     const pending=(await env.DB.prepare("SELECT id,amount,paid_amount FROM loan_emi_schedule WHERE loan_id=? AND status='pending' ORDER BY installment_no").bind(loan.id).all()).results||[];
-    const newEmi=pending.length?Math.ceil(after/pending.length):Number(loan.monthly_payment);
+    const strategy=String(d.strategy||'reduce_emi');
+    if(!['reduce_emi','reduce_tenure'].includes(strategy)) return response({error:'Choose reduce EMI or reduce tenure.'},400,request);
+    const currentEmi=Math.max(100,Number(loan.monthly_payment||0));
+    const newEmi=strategy==='reduce_tenure' ? currentEmi : (pending.length?Math.ceil(after/pending.length):currentEmi);
     const ops=[
       env.DB.prepare("UPDATE accounts SET balance=balance-? WHERE id=? AND user_id=? AND status='active' AND balance>=?").bind(amount,account.id,user.id,amount),
       env.DB.prepare("INSERT INTO ledger(id,account_id,transaction_group,type,amount,balance_after,description) SELECT ?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM accounts WHERE id=? AND balance=?)").bind(uid(),account.id,group,'loan_repayment',amount,Number(account.balance)-amount,`Loan principal part-payment · ${loan.loan_number}`,account.id,Number(account.balance)-amount),
-      env.DB.prepare("UPDATE demo_loans SET outstanding_amount=?,monthly_payment=?,updated_at=datetime('now') WHERE id=? AND user_id=? AND status='active' AND outstanding_amount=? AND EXISTS(SELECT 1 FROM ledger WHERE transaction_group=? AND type='loan_repayment')").bind(after,newEmi,loan.id,user.id,before,group),
+      env.DB.prepare("UPDATE demo_loans SET outstanding_amount=?,monthly_payment=?,remaining_months=?,updated_at=datetime('now') WHERE id=? AND user_id=? AND status='active' AND outstanding_amount=? AND EXISTS(SELECT 1 FROM ledger WHERE transaction_group=? AND type='loan_repayment')").bind(after,newEmi,Math.ceil(after/Math.max(100,newEmi)),loan.id,user.id,before,group),
       env.DB.prepare("INSERT INTO loan_payment_records(id,idempotency_key,loan_id,loan_number,borrower_user_id,payer_user_id,payer_account_id,payment_method,amount,reference,actor_user_id,allocations_json) SELECT ?,?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM demo_loans WHERE id=? AND outstanding_amount=?)").bind(paymentId,idem,loan.id,loan.loan_number,user.id,user.id,account.id,'account',amount,reference,user.id,JSON.stringify([{type:'principal_part_payment',amount}]),loan.id,after)
     ];
-    for(let i=0;i<pending.length;i++){const remaining=after-newEmi*i;const installment=Math.max(100,Math.min(newEmi,remaining));ops.push(env.DB.prepare("UPDATE loan_emi_schedule SET amount=paid_amount+?,status='pending' WHERE id=? AND status='pending' AND EXISTS(SELECT 1 FROM demo_loans WHERE id=? AND outstanding_amount=?)").bind(installment,pending[i].id,loan.id,after));}
+    let scheduleRemaining=after;
+    for(let i=0;i<pending.length;i++){
+      if(scheduleRemaining<=0){
+        ops.push(env.DB.prepare("UPDATE loan_emi_schedule SET status='cancelled' WHERE id=? AND status='pending' AND EXISTS(SELECT 1 FROM demo_loans WHERE id=? AND outstanding_amount=?)").bind(pending[i].id,loan.id,after));
+        continue;
+      }
+      const dueNow=Math.max(0,Number(pending[i].amount)-Number(pending[i].paid_amount||0));
+      const installment=strategy==='reduce_tenure'?Math.min(Math.max(currentEmi,dueNow),scheduleRemaining):Math.min(newEmi,scheduleRemaining);
+      ops.push(env.DB.prepare("UPDATE loan_emi_schedule SET amount=paid_amount+?,status='pending' WHERE id=? AND status='pending' AND EXISTS(SELECT 1 FROM demo_loans WHERE id=? AND outstanding_amount=?)").bind(installment,pending[i].id,loan.id,after));
+      scheduleRemaining-=installment;
+    }
     const results=await env.DB.batch(ops);
     if(!Number(results?.[0]?.meta?.changes||0)||!Number(results?.[2]?.meta?.changes||0)) return response({error:'Part-payment could not be completed safely. Refresh and retry.'},409,request);
     await postTreasury(env,user,'loan_repayment',amount,`Loan principal part-payment · ${loan.loan_number}`,'loan_payment',paymentId,group);
     await notify(env,user.id,'Loan part-payment received',`N₹${(amount/100).toFixed(2)} part-payment received for ${loan.loan_number}. New outstanding: N₹${(after/100).toFixed(2)}.`);
-    await audit(env,user,'loan_principal_part_payment','demo_loan',loan.id,{amount,before,after,newMonthlyPayment:newEmi,reference});
-    return response({ok:true,reference,outstanding:after,monthlyPayment:newEmi,message:`Part-payment received. New outstanding N₹${(after/100).toFixed(2)}; revised demo EMI N₹${(newEmi/100).toFixed(2)}.`},200,request);
+    await audit(env,user,'loan_principal_part_payment','demo_loan',loan.id,{amount,before,after,strategy,newMonthlyPayment:newEmi,reference});
+    const newRemaining=Math.ceil(after/Math.max(100,newEmi));
+    return response({ok:true,reference,outstanding:after,monthlyPayment:newEmi,remainingMonths:newRemaining,strategy,message:`Part-payment received. New outstanding N₹${(after/100).toFixed(2)}; ${strategy==='reduce_tenure'?'monthly EMI retained and tenure reduced':'monthly EMI revised'}.`},200,request);
   }
 
   // Branch Counter: account lookup, cash deposit/withdrawal and credit-card collection.
