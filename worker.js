@@ -176,10 +176,11 @@ async function ensureLendingProducts(env) {
     ['USED_CAR','vehicle_loan','Used Car Loan',{processingRate:2,minProcessingFee:1000,maxProcessingFee:25000,fileCharge:1100,documentationCharge:500,valuationCharge:1000,maxFinancePercent:80,minTenure:12,maxTenure:60}],
     ['NEW_BIKE','vehicle_loan','New Bike Loan',{processingRate:2,minProcessingFee:1000,maxProcessingFee:25000,fileCharge:1100,documentationCharge:500,maxFinancePercent:85,minTenure:12,maxTenure:60}],
     ['USED_BIKE','vehicle_loan','Used Bike Loan',{processingRate:2.5,minProcessingFee:1000,maxProcessingFee:25000,fileCharge:1100,documentationCharge:500,valuationCharge:1000,maxFinancePercent:75,minTenure:12,maxTenure:36}],
+    ['REWARDS','credit_card','Nova Rewards Card',{joiningFee:0,annualFee:0,rewardRate:0.25,minLimit:5000,maxLimit:50000}],
     ['SILVER','credit_card','Silver Card',{joiningFee:499,annualFee:499,rewardRate:0.5,minLimit:10000,maxLimit:75000}],
     ['PLATINUM','credit_card','Platinum Card',{joiningFee:999,annualFee:1499,rewardRate:1,minLimit:50000,maxLimit:200000}],
     ['SIGNATURE','credit_card','Signature Card',{joiningFee:2499,annualFee:4999,rewardRate:1.5,minLimit:100000,maxLimit:500000}],
-    ['INFINITE','credit_card','Infinite Card',{joiningFee:7500,annualFee:15000,rewardRate:2,minLimit:300000,maxLimit:1500000}]
+    ['INFINITE','credit_card','Infinite Card',{joiningFee:7500,annualFee:15000,rewardRate:2,minLimit:300000,maxLimit:1500000,accessMode:'invite_only'}]
   ];
   for (const [code,category,name,pricing] of defaults) {
     const exists=await env.DB.prepare('SELECT product_code FROM lending_products WHERE product_code=?').bind(code).first();
@@ -191,6 +192,49 @@ async function ensureLendingProducts(env) {
     ['virtual_cards','product_code',"TEXT NOT NULL DEFAULT 'SILVER'"],['virtual_cards','annual_fee','INTEGER NOT NULL DEFAULT 0'],['virtual_cards','reward_rate','REAL NOT NULL DEFAULT 0']
   ]) await ensureColumn(env,table,col,def);
 }
+
+async function ensureAdvancedCreditSuite(env) {
+  const ddl = [
+`CREATE TABLE IF NOT EXISTS card_limit_requests (
+ id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),card_id TEXT NOT NULL REFERENCES virtual_cards(id),
+ requested_limit INTEGER NOT NULL CHECK(requested_limit>0),monthly_income INTEGER NOT NULL DEFAULT 0,
+ employment_type TEXT NOT NULL DEFAULT '',income_proof_note TEXT NOT NULL DEFAULT '',existing_obligations INTEGER NOT NULL DEFAULT 0,
+ reason TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'pending',offered_limit INTEGER,
+ admin_note TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL DEFAULT (datetime('now')),reviewed_at TEXT,reviewed_by TEXT)`,
+`CREATE TABLE IF NOT EXISTS card_limit_offers (
+ id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),card_id TEXT NOT NULL REFERENCES virtual_cards(id),
+ offered_limit INTEGER NOT NULL CHECK(offered_limit>0),expires_at TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',
+ message TEXT NOT NULL DEFAULT '',created_by TEXT,created_at TEXT NOT NULL DEFAULT (datetime('now')),responded_at TEXT)`,
+`CREATE TABLE IF NOT EXISTS card_upgrade_requests (
+ id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),card_id TEXT NOT NULL REFERENCES virtual_cards(id),
+ request_type TEXT NOT NULL CHECK(request_type IN ('upgrade','downgrade')),target_product TEXT NOT NULL,
+ fee_snapshot_json TEXT NOT NULL DEFAULT '{}',status TEXT NOT NULL DEFAULT 'pending',admin_note TEXT NOT NULL DEFAULT '',
+ created_at TEXT NOT NULL DEFAULT (datetime('now')),reviewed_at TEXT,reviewed_by TEXT)`,
+`CREATE TABLE IF NOT EXISTS card_invitations (
+ id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),product_code TEXT NOT NULL,offered_limit INTEGER NOT NULL,
+ fee_snapshot_json TEXT NOT NULL DEFAULT '{}',expires_at TEXT NOT NULL,message TEXT NOT NULL DEFAULT '',
+ status TEXT NOT NULL DEFAULT 'sent',created_by TEXT,created_at TEXT NOT NULL DEFAULT (datetime('now')),responded_at TEXT)`,
+`CREATE TABLE IF NOT EXISTS loan_counter_offers (
+ id TEXT PRIMARY KEY,application_id TEXT NOT NULL REFERENCES loan_applications(id),user_id TEXT NOT NULL REFERENCES users(id),
+ version INTEGER NOT NULL,offered_amount INTEGER NOT NULL,interest_rate REAL NOT NULL DEFAULT 0,tenure_months INTEGER NOT NULL,
+ processing_fee INTEGER NOT NULL DEFAULT 0,expires_at TEXT NOT NULL,notes TEXT NOT NULL DEFAULT '',
+ status TEXT NOT NULL DEFAULT 'pending',created_by TEXT,created_at TEXT NOT NULL DEFAULT (datetime('now')),
+ responded_at TEXT,consent_snapshot_json TEXT NOT NULL DEFAULT '{}',emi_amount INTEGER NOT NULL DEFAULT 0,total_repayment INTEGER NOT NULL DEFAULT 0,UNIQUE(application_id,version))`,
+`CREATE TABLE IF NOT EXISTS offer_acceptance_records (
+ id TEXT PRIMARY KEY,user_id TEXT NOT NULL,offer_type TEXT NOT NULL,offer_id TEXT NOT NULL,
+ decision TEXT NOT NULL,terms_snapshot_json TEXT NOT NULL,created_at TEXT NOT NULL DEFAULT (datetime('now')))`,
+`CREATE TABLE IF NOT EXISTS card_lifecycle_events (
+ id TEXT PRIMARY KEY,user_id TEXT NOT NULL,card_id TEXT NOT NULL,event_type TEXT NOT NULL,details_json TEXT NOT NULL DEFAULT '{}',
+ actor_user_id TEXT,created_at TEXT NOT NULL DEFAULT (datetime('now')))`,
+`CREATE INDEX IF NOT EXISTS idx_card_limit_status ON card_limit_requests(status,created_at)`,
+`CREATE INDEX IF NOT EXISTS idx_loan_counter_status ON loan_counter_offers(user_id,status,expires_at)`
+  ];
+  for (const sql of ddl) await env.DB.prepare(sql).run();
+  await ensureColumn(env,"loan_applications","counter_offer_interest_rate","REAL NOT NULL DEFAULT 0");
+  await ensureColumn(env,"loan_applications","counter_offer_emi","INTEGER NOT NULL DEFAULT 0");
+  await ensureColumn(env,"loan_applications","counter_offer_total_repayment","INTEGER NOT NULL DEFAULT 0");
+}
+
 function moneyMinor(value){const n=Math.round(Number(value||0)*100);return Number.isSafeInteger(n)&&n>=0?n:null;}
 function calculateLoanCharges(amountMinor, pricing){let fee=Math.round(amountMinor*Number(pricing.processingRate||0)/100);const min=moneyMinor(pricing.minProcessingFee??0)??0,max=moneyMinor(pricing.maxProcessingFee??999999999)??999999999;fee=Math.max(min,Math.min(max,fee));return {processingFee:fee,fileCharge:moneyMinor(pricing.fileCharge??0)||0,documentationCharge:moneyMinor(pricing.documentationCharge??0)||0,valuationCharge:moneyMinor(pricing.valuationCharge??0)||0};}
 
@@ -1777,6 +1821,7 @@ async function route(request, env) {
     const product=await env.DB.prepare("SELECT * FROM lending_products WHERE product_code=? AND category='credit_card' AND active=1").bind(productCode).first();
     if(!product)return response({error:"Selected credit card variant is unavailable."},400,request);
     const pricing=JSON.parse(product.pricing_json||'{}');
+    if(productCode==='INFINITE' && pricing.accessMode==='invite_only') return response({error:'Infinite Card is currently invitation-only. Accept a valid invitation from your Offers Centre.'},403,request);
     const monthlySurplus=Math.max(0,income-expenses-emi);
     // Fictional, configurable-style heuristic: 3x monthly surplus, capped at N₹200,000.
     // Existing outstanding informs the risk adjustment; this is not a real credit decision.
@@ -2378,6 +2423,165 @@ async function route(request, env) {
     const rows=await env.DB.prepare("SELECT * FROM audit_events ORDER BY created_at DESC LIMIT 300").all();
     return response({events:rows.results||[]},200,request);
   }
+
+  // v11.4.0 Advanced Credit & Lending Suite — all monetary values stored in minor units.
+  await ensureAdvancedCreditSuite(env);
+  const offerId=()=>uid();
+  if (method==='GET' && path==='/api/credit-offers') {
+    const [limits,preapproved,invites,counters,upgrades]=await Promise.all([
+      env.DB.prepare("SELECT * FROM card_limit_requests WHERE user_id=? ORDER BY created_at DESC LIMIT 30").bind(user.id).all(),
+      env.DB.prepare("SELECT * FROM card_limit_offers WHERE user_id=? ORDER BY created_at DESC LIMIT 30").bind(user.id).all(),
+      env.DB.prepare("SELECT * FROM card_invitations WHERE user_id=? ORDER BY created_at DESC LIMIT 30").bind(user.id).all(),
+      env.DB.prepare("SELECT * FROM loan_counter_offers WHERE user_id=? ORDER BY created_at DESC LIMIT 30").bind(user.id).all(),
+      env.DB.prepare("SELECT * FROM card_upgrade_requests WHERE user_id=? ORDER BY created_at DESC LIMIT 30").bind(user.id).all()
+    ]);
+    return response({limitRequests:limits.results||[],limitOffers:preapproved.results||[],invitations:invites.results||[],loanCounterOffers:counters.results||[],cardChanges:upgrades.results||[]},200,request);
+  }
+  if(method==='POST' && path==='/api/cards/limit-enhancement'){
+    const d=await body(request), cardId=String(d.cardId||''), desired=Math.round(Number(d.desiredLimit)*100), income=Math.round(Number(d.monthlyIncome||0)*100), obligations=Math.round(Number(d.existingObligations||0)*100);
+    if(!cardId||!Number.isSafeInteger(desired)||desired<=0||!Number.isSafeInteger(income)||income<0||!Number.isSafeInteger(obligations)||obligations<0||String(d.reason||'').trim().length<5) return response({error:'Valid card, requested limit, income, obligations and reason are required.'},400,request);
+    const card=await env.DB.prepare("SELECT id,status FROM virtual_cards WHERE id=? AND user_id=?").bind(cardId,user.id).first();
+    if(!card||card.status!=='active')return response({error:'Only your active card can be used for a limit enhancement request.'},400,request);
+    const pending=await env.DB.prepare("SELECT id FROM card_limit_requests WHERE card_id=? AND status='pending'").bind(cardId).first();
+    if(pending)return response({error:'A limit enhancement request is already pending for this card.'},409,request);
+    const id=offerId();
+    await env.DB.prepare("INSERT INTO card_limit_requests(id,user_id,card_id,requested_limit,monthly_income,employment_type,income_proof_note,existing_obligations,reason) VALUES(?,?,?,?,?,?,?,?,?)").bind(id,user.id,cardId,desired,income,String(d.employmentType||''),String(d.incomeProofNote||''),obligations,String(d.reason).trim()).run();
+    await audit(env,user,'card_limit_enhancement_requested','card',cardId,{requestId:id,requestedLimit:desired});
+    await notify(env,user.id,'Limit enhancement submitted','Your credit limit enhancement request has been submitted for review.');
+    return response({ok:true,id},201,request);
+  }
+  if(method==='POST' && path==='/api/card-offers/respond'){
+    const d=await body(request),type=String(d.type||''),id=String(d.id||''),decision=String(d.decision||'');
+    if(!id||!['accept','reject'].includes(decision)||!['limit','invitation','loan_counter'].includes(type))return response({error:'Invalid offer response.'},400,request);
+    const table=type==='limit'?'card_limit_offers':type==='invitation'?'card_invitations':'loan_counter_offers';
+    const row=await env.DB.prepare(`SELECT * FROM ${table} WHERE id=? AND user_id=?`).bind(id,user.id).first();
+    if(!row||row.status!=='pending'||new Date(row.expires_at).getTime()<=Date.now())return response({error:'Offer is unavailable or expired.'},409,request);
+    const terms=JSON.stringify(row);
+    if(type==='limit'&&decision==='accept'){
+      const card=await env.DB.prepare("SELECT * FROM virtual_cards WHERE id=? AND user_id=? AND status='active'").bind(row.card_id,user.id).first();
+      if(!card||Number(card.outstanding||0)>Number(row.offered_limit))return response({error:'This offer cannot be applied because the card is inactive or its outstanding exceeds the offered limit.'},409,request);
+      await env.DB.prepare("UPDATE virtual_cards SET credit_limit=? WHERE id=? AND user_id=? AND status='active'").bind(row.offered_limit,row.card_id,user.id).run();
+    }
+    await env.DB.prepare(`UPDATE ${table} SET status=?,responded_at=datetime('now') WHERE id=? AND status='pending'`).bind(decision==='accept'?'accepted':'rejected',id).run();
+    await env.DB.prepare("INSERT INTO offer_acceptance_records(id,user_id,offer_type,offer_id,decision,terms_snapshot_json) VALUES(?,?,?,?,?,?)").bind(offerId(),user.id,type,id,decision,terms).run();
+    if(type==='invitation' && decision==='accept'){
+      await ensureLendingProducts(env); await ensureApplicationTracking(env);
+      const product=await env.DB.prepare("SELECT * FROM lending_products WHERE product_code=? AND category='credit_card'").bind(row.product_code).first();
+      if(product){
+        const pricing=JSON.parse(row.fee_snapshot_json||product.pricing_json||'{}'),appId=offerId(),appNo=newApplicationNumber("NB-CC",appId),requested=Math.max(1,Math.min(Number(row.offered_limit),Number(moneyMinor(pricing.maxLimit)||row.offered_limit)));
+        await env.DB.prepare("INSERT INTO card_applications(id,user_id,requested_limit,monthly_income,monthly_expenses,existing_debt,suggested_limit,application_number,product_code,pricing_version,joining_fee_snapshot,annual_fee_snapshot,reward_rate_snapshot,min_limit_snapshot,max_limit_snapshot) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)").bind(appId,user.id,requested,0,0,0,requested,appNo,row.product_code,Number(product.version||1),moneyMinor(pricing.joiningFee)||0,row.product_code==='REWARDS'?0:(moneyMinor(pricing.annualFee)||0),Number(pricing.rewardRate||0),moneyMinor(pricing.minLimit)||0,moneyMinor(pricing.maxLimit)||0).run();
+        await notify(env,user.id,'Card invitation converted','Your invitation has been converted into a card application for eligibility review.');
+        await audit(env,user,'card_invitation_converted','card_application',appId,{invitationId:id,productCode:row.product_code,applicationNumber:appNo});
+      }
+    }
+    if(type==='loan_counter' && decision==='accept'){
+      const amount=Number(row.offered_amount),tenure=Number(row.tenure_months);
+      await env.DB.prepare("UPDATE loan_applications SET sanctioned_amount=?,tenure_months=?,processing_fee=?,counter_offer_interest_rate=?,counter_offer_emi=?,counter_offer_total_repayment=?,status='accepted',updated_at=datetime('now') WHERE id=? AND user_id=? AND status IN ('pending','verified','need_documents','approved')").bind(amount,tenure,Number(row.processing_fee||0),Number(row.interest_rate||0),Number(row.emi_amount||0),Number(row.total_repayment||0),row.application_id,user.id).run();
+      await env.DB.prepare("UPDATE loan_counter_offers SET consent_snapshot_json=? WHERE id=?").bind(JSON.stringify({amount,interestRate:row.interest_rate,tenureMonths:tenure,processingFee:row.processing_fee,consentedAt:new Date().toISOString()}),id).run();
+    }
+    await audit(env,user,`offer_${decision}`,type,id,{});
+    return response({ok:true,status:decision==='accept'?'accepted':'rejected',message:'Your response has been recorded. Final verification/approval may still be required.'},200,request);
+  }
+  if(method==='POST' && path==='/api/cards/lifecycle-request'){
+    const d=await body(request),cardId=String(d.cardId||''),target=String(d.targetProduct||'').toUpperCase(),kind=String(d.requestType||'');
+    if(!['upgrade','downgrade'].includes(kind)||!['REWARDS','SILVER','PLATINUM','SIGNATURE','INFINITE'].includes(target))return response({error:'Choose a valid card change.'},400,request);
+    const card=await env.DB.prepare("SELECT * FROM virtual_cards WHERE id=? AND user_id=? AND status='active'").bind(cardId,user.id).first();
+    const product=await env.DB.prepare("SELECT pricing_json FROM lending_products WHERE product_code=? AND category='credit_card' AND active=1").bind(target).first();
+    if(!card||!product)return response({error:'Active card or target product not found.'},404,request);
+    const fee=JSON.parse(product.pricing_json||'{}');
+    const id=offerId();
+    await env.DB.prepare("INSERT INTO card_upgrade_requests(id,user_id,card_id,request_type,target_product,fee_snapshot_json) VALUES(?,?,?,?,?,?)").bind(id,user.id,cardId,kind,target,JSON.stringify(fee)).run();
+    await audit(env,user,`card_${kind}_requested`,'card',cardId,{requestId:id,target});
+    await notify(env,user.id,'Card change request submitted',`Your ${kind} request is awaiting review.`);
+    return response({ok:true,id,feeSnapshot:fee},201,request);
+  }
+  if(path==='/api/admin/credit-suite' && method==='GET'){
+    if(!isSuperAdmin(user))return response({error:'Super Admin access required.'},403,request);
+    const [limits,limitOffers,invites,counters,changes,products]=await Promise.all([
+      env.DB.prepare("SELECT r.*,u.display_name,u.username FROM card_limit_requests r JOIN users u ON u.id=r.user_id ORDER BY r.created_at DESC LIMIT 200").all(),
+      env.DB.prepare("SELECT o.*,u.display_name,u.username FROM card_limit_offers o JOIN users u ON u.id=o.user_id ORDER BY o.created_at DESC LIMIT 200").all(),
+      env.DB.prepare("SELECT i.*,u.display_name,u.username FROM card_invitations i JOIN users u ON u.id=i.user_id ORDER BY i.created_at DESC LIMIT 200").all(),
+      env.DB.prepare("SELECT o.*,u.display_name,u.username FROM loan_counter_offers o JOIN users u ON u.id=o.user_id ORDER BY o.created_at DESC LIMIT 200").all(),
+      env.DB.prepare("SELECT r.*,u.display_name,u.username FROM card_upgrade_requests r JOIN users u ON u.id=r.user_id ORDER BY r.created_at DESC LIMIT 200").all(),
+      env.DB.prepare("SELECT * FROM lending_products WHERE category='credit_card' ORDER BY product_code").all()
+    ]);
+    return response({limitRequests:limits.results||[],limitOffers:limitOffers.results||[],invitations:invites.results||[],loanCounterOffers:counters.results||[],cardChanges:changes.results||[],products:(products.results||[]).map(x=>({...x,pricing:JSON.parse(x.pricing_json||'{}')}))},200,request);
+  }
+  if(path==='/api/admin/credit-suite/action' && method==='POST'){
+    if(!isSuperAdmin(user))return response({error:'Super Admin access required.'},403,request);
+    const d=await body(request),action=String(d.action||''),id=String(d.id||''),now=new Date().toISOString();
+    if(action==='review_limit'){
+      const row=await env.DB.prepare("SELECT * FROM card_limit_requests WHERE id=? AND status='pending'").bind(id).first();
+      if(!row)return response({error:'Pending request not found.'},404,request);
+      const status=String(d.status||''),offer=Number(d.offeredLimit||0);
+      if(!['approved','rejected','counter_offer'].includes(status)||(status==='counter_offer'&&(!Number.isFinite(offer)||offer<=0)))return response({error:'Invalid review decision or offered limit.'},400,request);
+      await env.DB.prepare("UPDATE card_limit_requests SET status=?,offered_limit=?,admin_note=?,reviewed_at=datetime('now'),reviewed_by=? WHERE id=? AND status='pending'").bind(status,offer?Math.round(offer*100):null,String(d.note||''),user.id,id).run();
+      if(status==='approved'){await env.DB.prepare("UPDATE virtual_cards SET credit_limit=? WHERE id=? AND user_id=?").bind(Math.round(offer*100)||row.requested_limit,row.card_id,row.user_id).run();}
+      if(status==='counter_offer'){const oid=offerId();const exp=new Date(Date.now()+7*86400000).toISOString();await env.DB.prepare("INSERT INTO card_limit_offers(id,user_id,card_id,offered_limit,expires_at,message,created_by) VALUES(?,?,?,?,?,?,?)").bind(oid,row.user_id,row.card_id,Math.round(offer*100),exp,String(d.note||''),user.id).run();}
+      await notify(env,row.user_id,'Credit limit request reviewed',`Your request status is ${status}.`);
+      await audit(env,user,'card_limit_request_reviewed','card_limit_request',id,{status,offeredLimit:offer});
+      return response({ok:true},200,request);
+    }
+    if(action==='create_limit_offer'||action==='invite_card'){
+      const userId=String(d.userId||''),cardId=String(d.cardId||''),limit=Math.round(Number(d.limit)*100),days=Math.max(1,Math.min(90,Number(d.validDays||7)));
+      const target=String(d.productCode||'').toUpperCase();
+      if(!userId||!Number.isSafeInteger(limit)||limit<=0)return response({error:'Customer and valid limit are required.'},400,request);
+      const expiry=new Date(Date.now()+days*86400000).toISOString(),oid=offerId();
+      if(action==='create_limit_offer'){
+        if(!cardId)return response({error:'Card is required.'},400,request);
+        const card=await env.DB.prepare("SELECT id FROM virtual_cards WHERE id=? AND user_id=?").bind(cardId,userId).first();if(!card)return response({error:'Customer card not found.'},404,request);
+        await env.DB.prepare("INSERT INTO card_limit_offers(id,user_id,card_id,offered_limit,expires_at,message,created_by) VALUES(?,?,?,?,?,?,?)").bind(oid,userId,cardId,limit,expiry,String(d.message||''),user.id).run();
+      }else{
+        const prod=await env.DB.prepare("SELECT pricing_json FROM lending_products WHERE product_code=? AND category='credit_card'").bind(target).first();if(!prod)return response({error:'Card product not found.'},404,request);
+        await env.DB.prepare("INSERT INTO card_invitations(id,user_id,product_code,offered_limit,fee_snapshot_json,expires_at,message,created_by) VALUES(?,?,?,?,?,?,?,?)").bind(oid,userId,target,limit,prod.pricing_json,expiry,String(d.message||''),user.id).run();
+      }
+      await notify(env,userId,'NovaBank card offer',String(d.message||'You have received a new card offer.'));
+      await audit(env,user,action,'card_offer',oid,{userId,target,limit});
+      return response({ok:true,id:oid},201,request);
+    }
+    if(action==='review_card_change'){
+      const row=await env.DB.prepare("SELECT * FROM card_upgrade_requests WHERE id=? AND status='pending'").bind(id).first();if(!row)return response({error:'Pending card request not found.'},404,request);
+      const status=String(d.status||'');if(!['approved','rejected'].includes(status))return response({error:'Invalid decision.'},400,request);
+      const card=await env.DB.prepare("SELECT * FROM virtual_cards WHERE id=? AND user_id=?").bind(row.card_id,row.user_id).first();
+      if(status==='approved'&&(!card||Number(card.outstanding)>0||card.status!=='active'))return response({error:'Outstanding must be cleared and card active before lifecycle change.'},409,request);
+      await env.DB.prepare("UPDATE card_upgrade_requests SET status=?,admin_note=?,reviewed_at=datetime('now'),reviewed_by=? WHERE id=?").bind(status,String(d.note||''),user.id,id).run();
+      if(status==='approved'){
+        // Approval records the target tier; the existing card remains active until replacement issuance is completed.
+        await env.DB.prepare("INSERT INTO card_lifecycle_events(id,user_id,card_id,event_type,details_json,actor_user_id) VALUES(?,?,?,?,?,?)").bind(offerId(),row.user_id,row.card_id,row.request_type,JSON.stringify({targetProduct:row.target_product,feeSnapshot:JSON.parse(row.fee_snapshot_json||'{}')}),user.id).run();
+        await notify(env,row.user_id,'Card change approved','Your old card has been closed as part of the approved card change. Contact support to complete new card issuance.');
+      }else await notify(env,row.user_id,'Card change declined','Your card change request was declined.');
+      await audit(env,user,`card_change_${status}`,'card_change',id,{});
+      return response({ok:true},200,request);
+    }
+    if(action==='counter_offer_loan'){
+      const app=await env.DB.prepare("SELECT * FROM loan_applications WHERE id=?").bind(id).first();if(!app)return response({error:'Loan application not found.'},404,request);
+      const amount=Math.round(Number(d.amount)*100),tenure=Number(d.tenureMonths),rate=Number(d.interestRate||0),fee=Math.round(Number(d.processingFee||0)*100);
+      if(!Number.isSafeInteger(amount)||amount<=0||amount>app.requested_amount||!Number.isInteger(tenure)||tenure<1||tenure>120||!Number.isFinite(rate)||rate<0||rate>60||!Number.isSafeInteger(fee)||fee<0)return response({error:'Invalid counter-offer terms.'},400,request);
+      const old=await env.DB.prepare("SELECT COALESCE(MAX(version),0) AS v FROM loan_counter_offers WHERE application_id=?").bind(id).first();
+      const oid=offerId(),expiry=new Date(Date.now()+Math.max(1,Math.min(30,Number(d.validDays||7)))*86400000).toISOString();
+      const monthlyRate=rate/1200, emi=monthlyRate===0?Math.ceil(amount/tenure):Math.ceil(amount*monthlyRate*Math.pow(1+monthlyRate,tenure)/(Math.pow(1+monthlyRate,tenure)-1));
+      const totalRepayment=emi*tenure;
+      await env.DB.prepare("INSERT INTO loan_counter_offers(id,application_id,user_id,version,offered_amount,interest_rate,tenure_months,processing_fee,expires_at,notes,created_by,emi_amount,total_repayment) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)").bind(oid,id,app.user_id,Number(old.v||0)+1,amount,rate,tenure,fee,expiry,String(d.notes||''),user.id,emi,totalRepayment).run();
+      await notify(env,app.user_id,'Loan counter-offer received','Review the revised loan terms in your Offers Centre.');
+      await audit(env,user,'loan_counter_offer_created','loan_application',id,{offerId:oid,version:Number(old.v||0)+1});
+      return response({ok:true,id:oid},201,request);
+    }
+    if(action==='update_card_pricing'){
+      const code=String(d.productCode||'').toUpperCase(),pricing=d.pricing;
+      if(!['REWARDS','SILVER','PLATINUM','SIGNATURE','INFINITE'].includes(code)||!pricing||typeof pricing!=='object')return response({error:'Invalid product pricing.'},400,request);
+      const product=await env.DB.prepare("SELECT * FROM lending_products WHERE product_code=? AND category='credit_card'").bind(code).first();if(!product)return response({error:'Product not found.'},404,request);
+      const clean={};for(const k of ['joiningFee','annualFee','rewardRate','minLimit','maxLimit']){const n=Number(pricing[k]);if(!Number.isFinite(n)||n<0)return response({error:`Invalid ${k}.`},400,request);clean[k]=n;}
+      if(clean.minLimit<=0||clean.maxLimit<clean.minLimit)return response({error:'Invalid limit range.'},400,request);
+      clean.accessMode=code==='INFINITE'?(String(pricing.accessMode||'invite_only')==='open'?'open':'invite_only'):'open';
+      if(code==='REWARDS')clean.annualFee=0;
+      const version=Number(product.version||1)+1,json=JSON.stringify(clean);
+      await env.DB.prepare("UPDATE lending_products SET pricing_json=?,version=?,updated_by=?,updated_at=datetime('now') WHERE product_code=?").bind(json,version,user.id,code).run();
+      await env.DB.prepare("INSERT INTO product_pricing_history(id,product_code,version,pricing_json,actor_user_id) VALUES(?,?,?,?,?)").bind(offerId(),code,version,json,user.id).run();
+      await audit(env,user,'card_product_pricing_updated','lending_product',code,{version,pricing:clean});
+      return response({ok:true,version,pricing:clean},200,request);
+    }
+  }
+
   return response({error:"API route not found."},404,request);
 }
 

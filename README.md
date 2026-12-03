@@ -56,3 +56,47 @@ The Super Admin portal now includes a Refund Management tab for full or partial 
 - Super Admin → Products & Pricing → **Run due annual card fees**. Only active/blocked cards past their first anniversary with a positive annual fee are considered; each card is billed at most once per calendar year.
 - Customers can make a principal part-payment from Cards & Loans. The simulator recalculates the remaining 0% demo installment schedule.
 - Take a D1 backup before applying migrations. Never reset production D1 or rerun `schema.sql` over an existing production database.
+
+
+## v11.2.0
+See `PATCH_NOTES.md` for the loan statement, foreclosure quote and annual card-fee waiver controls included in this release.
+
+
+### v11.3.0 Loan servicing
+This release adds customer-facing loan statement and closure-certificate views, and allows a principal part-payment to either reduce the EMI or retain the EMI and reduce the remaining tenure. Closed loans remain visible in the customer loan list. The existing foreclosure payment, admin approval/rejection and reversal flow is retained. No database migration is required.
+
+
+## v11.4.0 – Advanced Credit & Lending Suite (unified release)
+This release extends the existing v11.3.1 Worker/D1 architecture. It is a fictional banking simulator, not a real credit decision or bank offer.
+
+### Included
+- Adds the Nova Rewards Card product to the existing credit-card catalogue. Its annual fee is fixed at zero by the Super Admin pricing endpoint; issued cards retain their fee snapshots. Infinite Card defaults to invite-only; Super Admin can switch its access mode to open.
+- Customer credit-limit enhancement requests with income, employment, obligations, proof reference and reason; Super Admin review can approve, reject or issue a lower-limit counter-offer.
+- Super Admin pre-approved limit offers. Customer acceptance applies the offered limit only to an active card when outstanding does not exceed the offered limit.
+- Premium card invitations with expiry and fee snapshot. Acceptance converts the invitation into a normal card application for eligibility review; invitation acceptance is not card approval.
+- Customer upgrade/downgrade requests with pricing snapshot; Super Admin review checks the card is active and outstanding is cleared. Approval records the lifecycle decision; replacement-card issuance remains a separate step and the old card is intentionally retained.
+- Versioned loan counter-offers with amount, interest rate, tenure, processing fee, expiry, EMI and total-repayment estimate. Customer consent is recorded; accepted terms are snapshotted on the loan application.
+- Customer Credit & Lending Offers Centre and Super Admin Advanced Credit & Lending panel.
+- Additive D1 tables and idempotent Worker-managed columns. Existing ledger entries and card/loan records are not deleted.
+
+### New API surfaces
+- `GET /api/credit-offers`
+- `POST /api/cards/limit-enhancement`
+- `POST /api/card-offers/respond`
+- `POST /api/cards/lifecycle-request`
+- `GET /api/admin/credit-suite`
+- `POST /api/admin/credit-suite/action`
+
+### Important limitations
+- Card upgrade/downgrade approval records the decision and lifecycle event but does not yet issue the replacement virtual card. Existing card remains active until issuance is completed.
+- Invitation acceptance creates a standard card application; normal verification and Super Admin approval are still required.
+- Loan counter-offer interest/EMI/total repayment are stored as accepted terms. Verify downstream sanction/disbursement and customer statement displays on staging before enabling the workflow for demo users.
+- Income-proof attachment upload is not implemented; the customer can enter a proof reference/note.
+- This package has not been deployed to Cloudflare or live D1-tested in this workspace.
+
+### Deployment
+1. Back up the existing D1 database and test against a cloned/staging database.
+2. Apply `migrations/004_advanced_credit_lending_suite.sql` once using your existing database binding. Do not run `schema.sql` over the existing database.
+3. Deploy the updated Worker and public assets using the current Wrangler configuration; keep the existing D1 database ID, binding, secrets and auth settings.
+4. Sign in as Super Admin and verify the Advanced Credit & Lending Suite panel. Test customer limit request, pre-approved offer consent, card invitation conversion, upgrade/downgrade request review, pricing edits and loan counter-offer consent.
+5. Verify the original card outstanding, ledger, loan schedule and audit history remain intact. Do not reset or recreate D1.

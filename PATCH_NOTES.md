@@ -122,3 +122,68 @@
 - Updated sanction advice and approved-loan fee display to show saved processing rate, file, documentation and valuation charges.
 - Added additive migration `003_card_annual_fee_billing.sql`. No existing customer, account, card, loan or transaction rows are deleted or reset.
 - Simulator only: no real credit, money, interest or regulated banking service is provided.
+
+
+# NovaBank v11.2.0 — Loan Statements & Card Fee Waiver Controls
+
+## Included
+- Customer API for a consolidated loan statement: loan snapshot, repayment records, EMI schedule and related account-ledger entries.
+- Customer API for a live foreclosure quote showing current outstanding principal and explicitly disclosed configured charges. Current simulator default is zero additional foreclosure charge unless separately configured in a future release.
+- Super Admin lending-product pricing editor now supports an annual-fee waiver purchase-spend threshold for each credit-card product.
+- Annual card-fee run checks eligible purchase transactions over the trailing 365 days. If the configured threshold is met, it records a unique card/year waiver, sends a customer notification and writes an audit event instead of charging the annual fee.
+- Existing annual fee billing remains manually initiated by Super Admin; this release does not silently add a Cron Trigger or automatic scheduled billing.
+
+## Data safety
+- Additive table only: `card_annual_fee_waivers`.
+- Existing card fee billing table and unique card/year idempotency remain in place.
+- No existing rows are deleted or reset. No changes to D1 binding, database ID or `schema.sql`.
+- The waiver spend threshold is configured in rupees in Super Admin pricing and stored in the existing versioned `lending_products.pricing_json`.
+- Waiver qualification uses `card_transactions.type='purchase'` within the trailing 365 days. Other transaction types are excluded.
+
+## API additions
+- `GET /api/loans/:id/statement`
+- `GET /api/loans/:id/foreclosure-quote`
+
+## Deployment
+1. Back up D1 and test on a cloned/staging database first.
+2. Replace only the files listed in the ZIP's `PATCH_NOTES.md`.
+3. Preserve `schema.sql`, `wrangler.toml`, D1 binding/database ID and secrets.
+4. Deploy the Worker using the existing deployment workflow.
+5. Test a loan statement, foreclosure quote, card product threshold update, annual fee run below threshold and above threshold, plus repeat run idempotency.
+
+## Not included in this release
+- Scheduled automatic annual-fee execution (manual Super Admin run is retained).
+- Foreclosure payment reversal/approval redesign; the existing closure-request workflow remains authoritative.
+- New EMI-vs-tenure part-payment selection. Existing part-payment behavior remains the reduce-EMI implementation.
+- Customer statement UI and downloadable PDF presentation; statement data API is available for the next UI increment.
+
+Simulator only. NovaBank does not provide real credit, money, interest or regulated banking services.
+
+
+## v11.3.0 – Loan Closure & Repayment Management
+- Added reduce-tenure vs reduce-EMI choice for principal part-payments.
+- Reduce-tenure keeps the current EMI and shortens the remaining schedule; unused pending installments are marked cancelled (history is retained).
+- Added customer loan statement view using the existing statement API.
+- Closed loans remain visible in the customer loan list and expose a closure certificate view after admin approval.
+- Added authenticated closure-certificate API for fully closed loans.
+- Existing foreclosure quote, full-payment request, Super Admin approval/rejection and reversal workflow retained.
+- No schema migration required.
+
+
+## v11.3.1 – Statement & Certificate UI
+- Replaced plain-text loan statement with responsive branded statement layout, repayment history and EMI schedule tables, summary metrics and print-to-PDF support.
+- Redesigned loan closure certificate with branded layout, closure seal, structured account details and print-to-PDF support.
+- Fixed literal `\n` display in the old statement output by rendering structured HTML.
+- Frontend-only update; no Worker, schema, migration or D1 changes.
+
+
+# v11.4.0 – Advanced Credit & Lending Suite
+- Unified extension of the existing v11.3.1 codebase; preserves the existing Worker, D1 binding, ledger and card/loan tables.
+- Added Nova Rewards Card with zero annual fee, configurable joining fee and pricing snapshots. Infinite Card defaults to invite-only and its access mode is Super Admin configurable.
+- Added customer limit enhancement requests, Super Admin decisions/counter-offers and pre-approved limit offers with customer consent.
+- Added card invitations with expiry, pricing snapshots and conversion into a normal application after acceptance.
+- Added customer card upgrade/downgrade requests and Super Admin review with lifecycle audit events. Replacement card issuance is not included yet; the existing card is retained.
+- Added versioned loan counter-offers, EMI/total repayment calculation, expiry and consent snapshots.
+- Added customer offer centre and Super Admin suite panel.
+- Migration `004_advanced_credit_lending_suite.sql` creates additive tables only. Worker adds loan snapshot columns using idempotent `ensureColumn`.
+- No live Cloudflare deployment or D1 test was performed. Follow the v11.4.0 README staging checklist.
