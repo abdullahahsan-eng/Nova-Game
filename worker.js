@@ -1100,8 +1100,21 @@ async function route(request, env) {
   )`).run();
   if(path==='/api/admin/download-centre/payments' && method==='GET'){
     if(!isSuperAdmin(user))return response({error:'Super Admin access required.'},403,request);
-    const rows=await env.DB.prepare(`SELECT p.*,l.loan_number,u.display_name,a.account_number FROM loan_certificate_admin_payments p JOIN demo_loans l ON l.id=p.loan_id JOIN users u ON u.id=p.user_id LEFT JOIN accounts a ON a.id=p.account_id ORDER BY p.created_at DESC LIMIT 200`).all();
-    return response({payments:rows.results||[]},200,request);
+    const url=new URL(request.url),q=(url.searchParams.get('q')||'').trim(),mode=url.searchParams.get('mode')||'',from=url.searchParams.get('from')||'',to=url.searchParams.get('to')||'';
+    const rows=await env.DB.prepare(`SELECT p.*,l.loan_number,u.display_name,u.username,a.account_number FROM loan_certificate_admin_payments p JOIN demo_loans l ON l.id=p.loan_id JOIN users u ON u.id=p.user_id LEFT JOIN accounts a ON a.id=p.account_id WHERE (?='' OR p.payment_method=?) AND (?='' OR p.created_at>=?) AND (?='' OR p.created_at<=?) AND (?='' OR p.payment_reference LIKE ? OR l.loan_number LIKE ? OR a.account_number LIKE ? OR u.display_name LIKE ? OR p.branch_name LIKE ?) ORDER BY p.created_at DESC LIMIT 500`).bind(mode,mode,from,from,to,to,q,q,q,q,q,q).all();
+    return response({payments:rows.results||[],filters:{q,mode,from,to}},200,request);
+  }
+  const adminReceiptMatch=path.match(/^\/api\/admin\/download-centre\/receipt\/([^/]+)$/);
+  if(method==='GET' && adminReceiptMatch){
+    if(!isSuperAdmin(user))return response({error:'Super Admin access required.'},403,request);
+    const row=await env.DB.prepare(`SELECT p.*,l.loan_number,u.display_name,u.username,a.account_number FROM loan_certificate_admin_payments p JOIN demo_loans l ON l.id=p.loan_id JOIN users u ON u.id=p.user_id LEFT JOIN accounts a ON a.id=p.account_id WHERE p.id=? OR p.payment_reference=?`).bind(adminReceiptMatch[1],adminReceiptMatch[1]).first();
+    if(!row)return response({error:'Receipt not found.'},404,request);
+    return response({receipt:row},200,request);
+  }
+  if(path==='/api/admin/download-centre/reconciliation' && method==='GET'){
+    if(!isSuperAdmin(user))return response({error:'Super Admin access required.'},403,request);
+    const rows=await env.DB.prepare(`SELECT p.id,p.payment_reference,p.payment_method,p.amount,p.transaction_group,p.status,p.created_at,l.loan_number,u.display_name,a.account_number,CASE WHEN p.payment_method='cash_branch' THEN CASE WHEN EXISTS(SELECT 1 FROM treasury_ledger t WHERE t.transaction_group=p.transaction_group AND t.reference=p.payment_reference) THEN 'reconciled' ELSE 'treasury_missing' END ELSE CASE WHEN EXISTS(SELECT 1 FROM ledger x WHERE x.transaction_group=p.transaction_group) AND EXISTS(SELECT 1 FROM treasury_ledger t WHERE t.transaction_group=p.transaction_group AND t.reference=p.payment_reference) THEN 'reconciled' WHEN EXISTS(SELECT 1 FROM ledger x WHERE x.transaction_group=p.transaction_group) THEN 'treasury_missing' WHEN EXISTS(SELECT 1 FROM treasury_ledger t WHERE t.transaction_group=p.transaction_group) THEN 'account_ledger_missing' ELSE 'payment_records_only' END END AS reconciliation_status FROM loan_certificate_admin_payments p JOIN demo_loans l ON l.id=p.loan_id JOIN users u ON u.id=p.user_id LEFT JOIN accounts a ON a.id=p.account_id ORDER BY p.created_at DESC LIMIT 500`).all();
+    return response({items:rows.results||[]},200,request);
   }
   const adminCertificatePayMatch=path.match(/^\/api\/admin\/download-centre\/([^/]+)\/pay$/);
   if(method==='POST' && adminCertificatePayMatch){
@@ -1143,13 +1156,15 @@ async function route(request, env) {
     if(!isSuperAdmin(user))return response({error:'Super Admin access required.'},403,request);
     const loan=await env.DB.prepare("SELECT l.id,l.user_id,l.loan_number,l.principal_amount,l.outstanding_amount,l.status,l.updated_at,a.account_number,u.display_name,u.username FROM demo_loans l JOIN users u ON u.id=l.user_id LEFT JOIN accounts a ON a.id=l.account_id WHERE l.id=? AND l.status='closed' AND l.outstanding_amount=0").bind(adminCertificateMatch[1]).first();
     if(!loan)return response({error:'Fully closed loan with zero outstanding was not found.'},404,request);
+    const paid=await env.DB.prepare("SELECT id,payment_reference,payment_method,amount,created_at FROM loan_certificate_admin_payments WHERE loan_id=? AND status='paid' ORDER BY created_at DESC LIMIT 1").bind(loan.id).first();
+    if(!paid)return response({error:'Collect and confirm the certificate fee in Download Centre before issuing this certificate.'},402,request);
     const [closure,payments,access]=await Promise.all([
       env.DB.prepare("SELECT reviewed_at FROM product_closure_requests WHERE product_type='loan' AND product_id=? AND user_id=? AND status='approved' ORDER BY reviewed_at DESC LIMIT 1").bind(loan.id,loan.user_id).first(),
       env.DB.prepare("SELECT COALESCE(SUM(amount),0) AS total_paid,COUNT(*) AS payment_count FROM loan_payment_records WHERE loan_id=?").bind(loan.id).first(),
       env.DB.prepare('SELECT download_count,last_download_at FROM loan_certificate_access WHERE loan_id=?').bind(loan.id).first()
     ]);
     await audit(env,user,'admin_loan_closure_certificate_viewed','demo_loan',loan.id,{loanNumber:loan.loan_number,channel:'download_centre'});
-    return response({certificate:{certificateNumber:`NLC-${String(loan.loan_number||loan.id).replace(/[^A-Za-z0-9]/g,'').slice(-16).toUpperCase()}`,loanNumber:loan.loan_number,customerName:loan.display_name||loan.username,accountNumber:loan.account_number,principalAmount:Number(loan.principal_amount||0),totalRecordedPayments:Number(payments?.total_paid||0),paymentCount:Number(payments?.payment_count||0),outstandingAmount:0,status:'closed',closedAt:closure?.reviewed_at||loan.updated_at,issuedAt:new Date().toISOString(),downloadCount:Number(access?.download_count||0),lastDownloadAt:access?.last_download_at||null,note:'NovaBank fictional banking simulator certificate; not a real financial institution document.'}},200,request);
+    return response({certificate:{certificateNumber:`NLC-${String(loan.loan_number||loan.id).replace(/[^A-Za-z0-9]/g,'').slice(-16).toUpperCase()}`,loanNumber:loan.loan_number,customerName:loan.display_name||loan.username,accountNumber:loan.account_number,principalAmount:Number(loan.principal_amount||0),totalRecordedPayments:Number(payments?.total_paid||0),paymentCount:Number(payments?.payment_count||0),outstandingAmount:0,status:'closed',closedAt:closure?.reviewed_at||loan.updated_at,issuedAt:new Date().toISOString(),downloadCount:Number(access?.download_count||0),lastDownloadAt:access?.last_download_at||null,adminPaymentReference:paid.payment_reference,adminPaymentMethod:paid.payment_method,adminPaymentAmount:Number(paid.amount||0),adminPaymentDate:paid.created_at,note:'NovaBank fictional banking simulator certificate; not a real financial institution document.'}},200,request);
   }
   if(path==='/api/admin/certificate-access' && method==='GET'){
     if(!isSuperAdmin(user))return response({error:'Super Admin access required.'},403,request);
