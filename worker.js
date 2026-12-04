@@ -1092,6 +1092,52 @@ async function route(request, env) {
     const rows=await env.DB.prepare(`SELECT l.id AS loan_id,l.loan_number,l.principal_amount,l.outstanding_amount,l.status,l.updated_at AS loan_updated_at,u.id AS user_id,u.display_name,u.username,u.email,a.account_number,COALESCE(x.enabled,1) AS download_enabled,COALESCE(x.download_count,0) AS download_count,x.last_download_at,(SELECT COUNT(*) FROM loan_certificate_downloads d WHERE d.loan_id=l.id) AS paid_or_free_issues FROM demo_loans l JOIN users u ON u.id=l.user_id LEFT JOIN accounts a ON a.id=l.account_id LEFT JOIN loan_certificate_access x ON x.loan_id=l.id WHERE l.status='closed' AND l.outstanding_amount=0 AND (l.loan_number LIKE ? OR a.account_number LIKE ? OR u.display_name LIKE ? OR u.username LIKE ?) ORDER BY l.updated_at DESC LIMIT 100`).bind(`%${q}%`,`%${q}%`,`%${q}%`,`%${q}%`).all();
     return response({loans:rows.results||[]},200,request);
   }
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS loan_certificate_admin_payments (
+    id TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL UNIQUE, loan_id TEXT NOT NULL REFERENCES demo_loans(id), user_id TEXT NOT NULL REFERENCES users(id),
+    payment_method TEXT NOT NULL CHECK(payment_method IN ('cash_branch','account')), amount INTEGER NOT NULL CHECK(amount>=0),
+    payment_reference TEXT NOT NULL UNIQUE, transaction_group TEXT UNIQUE, account_id TEXT, branch_name TEXT, received_by TEXT,
+    status TEXT NOT NULL DEFAULT 'paid', created_by TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  )`).run();
+  if(path==='/api/admin/download-centre/payments' && method==='GET'){
+    if(!isSuperAdmin(user))return response({error:'Super Admin access required.'},403,request);
+    const rows=await env.DB.prepare(`SELECT p.*,l.loan_number,u.display_name,a.account_number FROM loan_certificate_admin_payments p JOIN demo_loans l ON l.id=p.loan_id JOIN users u ON u.id=p.user_id LEFT JOIN accounts a ON a.id=p.account_id ORDER BY p.created_at DESC LIMIT 200`).all();
+    return response({payments:rows.results||[]},200,request);
+  }
+  const adminCertificatePayMatch=path.match(/^\/api\/admin\/download-centre\/([^/]+)\/pay$/);
+  if(method==='POST' && adminCertificatePayMatch){
+    if(!isSuperAdmin(user))return response({error:'Super Admin access required.'},403,request);
+    const d=await body(request),loanId=adminCertificatePayMatch[1],paymentMethod=String(d.paymentMethod||''),idem=String(d.idempotencyKey||'').slice(0,100);
+    if(!idem)return response({error:'Unique payment request key is required.'},400,request);
+    const prior=await env.DB.prepare('SELECT * FROM loan_certificate_admin_payments WHERE idempotency_key=?').bind(idem).first();
+    if(prior)return response({ok:true,duplicate:true,payment:prior,message:'This payment was already recorded; no second debit was made.'},200,request);
+    const loan=await env.DB.prepare(`SELECT l.*,u.id AS customer_id,a.id AS linked_account_id,a.account_number,a.balance,a.status AS account_status FROM demo_loans l JOIN users u ON u.id=l.user_id LEFT JOIN accounts a ON a.id=l.account_id WHERE l.id=? AND l.status='closed' AND l.outstanding_amount=0`).bind(loanId).first();
+    if(!loan)return response({error:'Only a fully closed loan with zero outstanding can be paid for certificate issue.'},404,request);
+    const cfg=await env.DB.prepare("SELECT fee_amount FROM loan_certificate_settings WHERE id='global'").first(),fee=Number(cfg?.fee_amount??50000);
+    if(!Number.isSafeInteger(fee)||fee<=0)return response({error:'Certificate fee must be greater than zero before collecting payment.'},409,request);
+    const payId=uid(),group=uid(),reference='NCC-'+uid().replaceAll('-','').slice(0,14).toUpperCase();
+    await ensureTreasury(env);
+    const treasury=await env.DB.prepare('SELECT COALESCE(SUM(amount),0) AS balance FROM treasury_ledger').first(),before=Number(treasury?.balance||0),after=before+fee;
+    const ops=[];
+    if(paymentMethod==='cash_branch'){
+      const branch=String(d.branchName||'').trim().slice(0,80),receiver=String(d.receivedBy||'').trim().slice(0,80);
+      if(branch.length<2||receiver.length<2)return response({error:'Enter branch name and receiving staff name for cash collection.'},400,request);
+      ops.push(env.DB.prepare(`INSERT INTO treasury_ledger(id,transaction_group,type,amount,balance_after,description,source_type,source_id,actor_user_id,reference) VALUES(?,?,?,?,?,?,?,?,?,?)`).bind(uid(),group,'certificate_fee_cash_revenue',fee,after,`Cash certificate fee · ${loan.loan_number}`,'loan_certificate_admin_payment',payId,user.id,reference));
+      ops.push(env.DB.prepare("UPDATE treasury_accounts SET current_balance=?,updated_at=datetime('now') WHERE id='nova-treasury-main' AND current_balance=?").bind(after,before));
+      ops.push(env.DB.prepare(`INSERT INTO loan_certificate_admin_payments(id,idempotency_key,loan_id,user_id,payment_method,amount,payment_reference,transaction_group,branch_name,received_by,status,created_by) VALUES(?,?,?,?,?,?,?,?,?,?, 'paid',?)`).bind(payId,idem,loan.id,loan.user_id,'cash_branch',fee,reference,group,branch,receiver,user.id));
+    }else if(paymentMethod==='account'){
+      if(!loan.linked_account_id||loan.account_status!=='active')return response({error:'The loan-linked bank account is not active. Cash branch payment may be used instead.'},409,request);
+      if(Number(loan.balance)<fee)return response({error:'Insufficient balance in the loan-linked customer account.'},400,request);
+      const balanceAfter=Number(loan.balance)-fee;
+      ops.push(env.DB.prepare("UPDATE accounts SET balance=balance-? WHERE id=? AND user_id=? AND status='active' AND balance>=?").bind(fee,loan.linked_account_id,loan.user_id,fee));
+      ops.push(env.DB.prepare("INSERT INTO ledger(id,account_id,transaction_group,type,amount,balance_after,description) SELECT ?,?,?, 'certificate_fee',?,?,? WHERE EXISTS(SELECT 1 FROM accounts WHERE id=? AND balance=?)").bind(uid(),loan.linked_account_id,group,fee,balanceAfter,`Admin-issued closure certificate fee · ${loan.loan_number}`,loan.linked_account_id,balanceAfter));
+      ops.push(env.DB.prepare(`INSERT INTO treasury_ledger(id,transaction_group,type,amount,balance_after,description,source_type,source_id,actor_user_id,reference) SELECT ?,?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM ledger WHERE transaction_group=?)`).bind(uid(),group,'certificate_fee_account_revenue',fee,after,`Account-paid certificate fee · ${loan.loan_number}`,'loan_certificate_admin_payment',payId,user.id,reference,group));
+      ops.push(env.DB.prepare("UPDATE treasury_accounts SET current_balance=?,updated_at=datetime('now') WHERE id='nova-treasury-main' AND current_balance=? AND EXISTS(SELECT 1 FROM ledger WHERE transaction_group=?)").bind(after,before,group));
+      ops.push(env.DB.prepare(`INSERT INTO loan_certificate_admin_payments(id,idempotency_key,loan_id,user_id,payment_method,amount,payment_reference,transaction_group,account_id,status,created_by) SELECT ?,?,?,?,?,?,?,?,?, 'paid',? WHERE EXISTS(SELECT 1 FROM treasury_ledger WHERE transaction_group=?)`).bind(payId,idem,loan.id,loan.user_id,'account',fee,reference,group,loan.linked_account_id,user.id,group));
+    }else return response({error:'Choose Cash at Branch or Customer Account.'},400,request);
+    try{const results=await env.DB.batch(ops);if(!results.every(x=>Number(x?.meta?.changes??1)>0))return response({error:'Payment was not fully committed. Refresh and check payment history before retrying.'},409,request);}catch(e){const duplicate=await env.DB.prepare('SELECT * FROM loan_certificate_admin_payments WHERE idempotency_key=?').bind(idem).first();if(duplicate)return response({ok:true,duplicate:true,payment:duplicate},200,request);return response({error:'Payment could not be committed: '+String(e.message||e)},409,request);}
+    await audit(env,user,'admin_certificate_fee_collected','demo_loan',loan.id,{amount:fee,paymentMethod,reference,transactionGroup:group});
+    return response({ok:true,payment:{id:payId,loanNumber:loan.loan_number,amount:fee,paymentMethod,reference,createdAt:new Date().toISOString()},message:'Payment recorded. Receipt generated; certificate may now be issued.'},200,request);
+  }
   const adminCertificateMatch=path.match(/^\/api\/admin\/download-centre\/([^/]+)\/certificate$/);
   if(method==='GET' && adminCertificateMatch){
     if(!isSuperAdmin(user))return response({error:'Super Admin access required.'},403,request);
