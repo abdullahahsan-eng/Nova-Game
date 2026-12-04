@@ -132,3 +132,16 @@ No live Cloudflare deployment or production D1 change was performed. Preserve th
 - Restored the debit card preview inside My Cards.
 - Closed loans are separated into a Loan Archive with statement and closure-certificate actions.
 - No live Cloudflare deployment or production D1 data change was performed.
+
+## v12.2.0 – Certificate fees and statement PDF
+
+1. Back up the current D1 database and deploy to a staging Worker first.
+2. Apply the additive migration `migrations/006_certificate_fee_controls.sql` after migration 005. Do not run the full `schema.sql` against an existing database.
+3. Deploy the updated Worker and `public/` assets together.
+4. In the Super Admin portal, open Credit Hub → Loan Closure Certificate Controls. The default is first eligible download free per loan and ₹500 for subsequent downloads. Change these controls only after testing.
+5. Test a closed demo loan: first certificate download, second download paid from an account, second download paid from a credit card, insufficient balance/available credit, blocked/closed card, duplicate payment request with the same idempotency key, and the download history.
+6. Confirm the account-payment path reduces the account balance and adds one account ledger row; the card-payment path increases card outstanding and adds one card transaction; both create one Treasury revenue row and one download entitlement.
+7. Test account statement Print / Save PDF and CSV export using date/type filters.
+8. Review `PATCH_NOTES.md` for scope and remaining work. This build has not been deployed to the live Cloudflare Worker or tested against production D1.
+
+The certificate fee system is a fictional simulator feature. It does not process real bank/card payments.

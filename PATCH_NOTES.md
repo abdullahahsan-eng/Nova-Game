@@ -206,3 +206,15 @@ Simulator only. NovaBank does not provide real credit, money, interest or regula
 - Customer offer widgets moved into card/loan sections; debit card restored in My Cards.
 - Closed loans separated into Loan Archive.
 - Additive D1 migration: `migrations/005_loan_payment_reconciliation.sql`.
+
+# v12.2.0 – Certificate Fee Controls & PDF Statements (implementation build)
+- Added Super Admin controls for enabling/disabling the first free loan-closure-certificate download and setting the subsequent download fee (default ₹500).
+- Added per-loan certificate download history with download number, payment method, fee and reference.
+- Added certificate fee settlement from the customer's active NovaBank account or active NovaBank credit card. Account payment debits the selected account; card payment increases the selected card's outstanding amount and records a card transaction.
+- Added Treasury revenue posting, receipt reference, customer notification and audit event for paid certificate downloads.
+- Added an idempotency key to certificate payment requests so a retry with the same key returns the original result rather than charging again.
+- Certificate download requires a payment/download entitlement ID returned by the payment step.
+- Added account statement Print / Save PDF alongside the existing CSV export. Browser print dialog is used to save a PDF.
+- Added additive migration `006_certificate_fee_controls.sql`. Do not rerun `schema.sql` against production.
+- This implementation build does not include AutoPay mandate execution, loan top-up disbursement, or a complete all-document aggregation centre. Those remain future work and are not represented as completed.
+- No live Cloudflare deployment or production D1 changes were performed. Test on a staging database clone first.

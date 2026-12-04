@@ -1056,14 +1056,88 @@ async function route(request, env) {
     ]);
     return response({loan,payments:payments.results||[],schedule:schedule.results||[],transactions:transactions.results||[]},200,request);
   }
+  // Certificate download controls and fee settlement (additive; no existing ledger rows are rewritten).
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS loan_certificate_settings (
+    id TEXT PRIMARY KEY CHECK(id='global'), first_free_enabled INTEGER NOT NULL DEFAULT 1,
+    fee_amount INTEGER NOT NULL DEFAULT 50000, updated_by TEXT, updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  )`).run();
+  await env.DB.prepare("INSERT OR IGNORE INTO loan_certificate_settings(id) VALUES('global')").run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS loan_certificate_downloads (
+    id TEXT PRIMARY KEY, loan_id TEXT NOT NULL REFERENCES demo_loans(id), user_id TEXT NOT NULL REFERENCES users(id),
+    download_number INTEGER NOT NULL, fee_amount INTEGER NOT NULL DEFAULT 0,
+    payment_method TEXT NOT NULL CHECK(payment_method IN ('free','account','credit_card')),
+    payment_reference TEXT UNIQUE, transaction_group TEXT UNIQUE, idempotency_key TEXT UNIQUE, created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(loan_id,download_number)
+  )`).run();
+  await ensureColumn(env,'loan_certificate_downloads','idempotency_key','TEXT');
+  await env.DB.prepare('CREATE UNIQUE INDEX IF NOT EXISTS idx_certificate_download_idem ON loan_certificate_downloads(idempotency_key) WHERE idempotency_key IS NOT NULL').run();
+  if(path==='/api/admin/certificate-settings' && method==='GET'){
+    if(!isSuperAdmin(user))return response({error:'Super Admin access required.'},403,request);
+    const [settings,history]=await Promise.all([
+      env.DB.prepare("SELECT * FROM loan_certificate_settings WHERE id='global'").first(),
+      env.DB.prepare(`SELECT d.*,u.display_name,u.username,l.loan_number FROM loan_certificate_downloads d JOIN users u ON u.id=d.user_id JOIN demo_loans l ON l.id=d.loan_id ORDER BY d.created_at DESC LIMIT 300`).all()
+    ]);
+    return response({settings,history:history.results||[]},200,request);
+  }
+  if(path==='/api/admin/certificate-settings' && method==='POST'){
+    if(!isSuperAdmin(user))return response({error:'Super Admin access required.'},403,request);
+    const d=await body(request),fee=Math.round(Number(d.feeAmount)*100),free=!!d.firstFreeEnabled;
+    if(!Number.isSafeInteger(fee)||fee<0||fee>100000000)return response({error:'Enter a valid certificate fee.'},400,request);
+    await env.DB.prepare("UPDATE loan_certificate_settings SET first_free_enabled=?,fee_amount=?,updated_by=?,updated_at=datetime('now') WHERE id='global'").bind(free?1:0,fee,user.id).run();
+    await audit(env,user,'certificate_fee_settings_updated','loan_certificate_settings','global',{firstFreeEnabled:free,feeAmount:fee});
+    return response({ok:true,settings:{first_free_enabled:free?1:0,fee_amount:fee}},200,request);
+  }
+  const certificatePayMatch=path.match(/^\/api\/loans\/([^/]+)\/closure-certificate\/pay$/);
+  if(method==='POST' && certificatePayMatch){
+    const d=await body(request),methodType=String(d.paymentMethod||''),idem=String(d.idempotencyKey||'').slice(0,100),loan=await env.DB.prepare("SELECT * FROM demo_loans WHERE id=? AND user_id=? AND status='closed' AND outstanding_amount=0").bind(certificatePayMatch[1],user.id).first();
+    if(!loan)return response({error:'A fully closed loan belonging to your account is required.'},404,request);
+    if(!idem)return response({error:'Payment idempotency key is required.'},400,request);
+    const prior=await env.DB.prepare('SELECT * FROM loan_certificate_downloads WHERE idempotency_key=? AND loan_id=? AND user_id=?').bind(idem,loan.id,user.id).first();
+    if(prior)return response({ok:true,free:prior.payment_method==='free',reference:prior.payment_reference,fee:prior.fee_amount,downloadNumber:prior.download_number,downloadId:prior.id,message:'This certificate download payment was already processed.'},200,request);
+    const count=await env.DB.prepare('SELECT COUNT(*) AS n FROM loan_certificate_downloads WHERE loan_id=?').bind(loan.id).first();
+    const cfg=await env.DB.prepare("SELECT * FROM loan_certificate_settings WHERE id='global'").first();
+    const downloadNo=Number(count?.n||0)+1;
+    if(downloadNo===1 && Number(cfg?.first_free_enabled??1)===1){
+      const freeId=uid();
+      await env.DB.prepare("INSERT OR IGNORE INTO loan_certificate_downloads(id,loan_id,user_id,download_number,fee_amount,payment_method,idempotency_key) VALUES(?,?,?,1,0,'free',?)").bind(freeId,loan.id,user.id,idem).run();
+      const freeRow=await env.DB.prepare('SELECT id FROM loan_certificate_downloads WHERE loan_id=? AND user_id=? AND download_number=1').bind(loan.id,user.id).first();
+      return response({ok:true,free:true,downloadId:freeRow?.id,message:'Your first closure certificate download is free.'},200,request);
+    }
+    const fee=Number(cfg?.fee_amount??50000); if(fee<=0)return response({error:'Certificate fee is currently not configured.'},409,request);
+    const group=uid(),reference='NVC-'+group.replace(/-/g,'').slice(0,18).toUpperCase(),downloadId=uid(),ops=[];
+    if(methodType==='account'){
+      const account=await env.DB.prepare("SELECT * FROM accounts WHERE id=? AND user_id=? AND status='active'").bind(String(d.accountId||''),user.id).first();
+      if(!account||Number(account.balance)<fee)return response({error:'Selected active account has insufficient balance.'},400,request);
+      const after=Number(account.balance)-fee;
+      ops.push(env.DB.prepare("UPDATE accounts SET balance=balance-? WHERE id=? AND user_id=? AND status='active' AND balance>=?").bind(fee,account.id,user.id,fee));
+      ops.push(env.DB.prepare("INSERT INTO ledger(id,account_id,transaction_group,type,amount,balance_after,description) SELECT ?,?,?, 'certificate_fee',?,?,? WHERE EXISTS(SELECT 1 FROM accounts WHERE id=? AND balance=?)").bind(uid(),account.id,group,fee,after,`Loan closure certificate fee · ${loan.loan_number}`,account.id,after));
+    } else if(methodType==='credit_card'){
+      const card=await env.DB.prepare("SELECT * FROM virtual_cards WHERE id=? AND user_id=? AND status='active'").bind(String(d.cardId||''),user.id).first();
+      if(!card||Number(card.credit_limit)-Number(card.outstanding)<fee)return response({error:'Selected active credit card has insufficient available limit.'},400,request);
+      ops.push(env.DB.prepare("UPDATE virtual_cards SET outstanding=outstanding+? WHERE id=? AND user_id=? AND status='active' AND credit_limit-outstanding>=?").bind(fee,card.id,user.id,fee));
+      ops.push(env.DB.prepare("INSERT INTO card_transactions(id,card_id,user_id,transaction_group,type,amount,description) SELECT ?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM virtual_cards WHERE id=? AND user_id=? AND outstanding=?)").bind(uid(),card.id,user.id,group,'certificate_fee',fee,`Loan closure certificate fee · ${loan.loan_number}`,card.id,user.id,Number(card.outstanding)+fee));
+    } else return response({error:'Choose account or credit_card as payment method.'},400,request);
+    const treasury=await env.DB.prepare('SELECT COALESCE(SUM(amount),0) AS n FROM treasury_ledger').first(),afterTreasury=Number(treasury?.n||0)+fee;
+    const sourceExists=methodType==='account'?"EXISTS(SELECT 1 FROM ledger WHERE transaction_group=?)":"EXISTS(SELECT 1 FROM card_transactions WHERE transaction_group=?)";
+    ops.push(env.DB.prepare(`UPDATE treasury_accounts SET current_balance=?,updated_at=datetime('now') WHERE id='nova-treasury-main' AND ${sourceExists}`).bind(afterTreasury,group));
+    ops.push(env.DB.prepare("INSERT INTO treasury_ledger(id,transaction_group,type,amount,balance_after,description,source_type,source_id,actor_user_id,reference) SELECT ?,?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM treasury_accounts WHERE id='nova-treasury-main' AND current_balance=?)").bind(uid(),group,'certificate_fee_revenue',fee,afterTreasury,`Loan closure certificate fee · ${loan.loan_number}`,'loan_certificate',loan.id,user.id,reference,afterTreasury));
+    ops.push(env.DB.prepare("INSERT INTO loan_certificate_downloads(id,loan_id,user_id,download_number,fee_amount,payment_method,payment_reference,transaction_group,idempotency_key) SELECT ?,?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM treasury_ledger WHERE transaction_group=? AND reference=?)").bind(downloadId,loan.id,user.id,downloadNo,fee,methodType,reference,group,idem,group,reference));
+    try{const results=await env.DB.batch(ops);if(!results.every(x=>Number(x?.meta?.changes??1)>0))return response({error:'Payment was not fully committed. Refresh before retrying.'},409,request);}catch(e){return response({error:'Certificate payment could not be completed: '+String(e.message||e)},409,request);}
+    await audit(env,user,'loan_certificate_fee_paid','demo_loan',loan.id,{fee,paymentMethod:methodType,reference,transactionGroup:group,downloadNumber:downloadNo});
+    await notify(env,user.id,'Closure certificate payment successful',`N₹${(fee/100).toFixed(2)} certificate fee paid. Reference: ${reference}`);
+    return response({ok:true,reference,fee,downloadNumber:downloadNo,downloadId,message:'Payment successful. Your closure certificate is now available.'},200,request);
+  }
   const loanCertificateMatch=path.match(/^\/api\/loans\/([^/]+)\/closure-certificate$/);
   if(method==='GET' && loanCertificateMatch){
     const loan=await env.DB.prepare("SELECT id,loan_number,principal_amount,outstanding_amount,status,updated_at,account_id,application_id FROM demo_loans WHERE id=? AND user_id=?").bind(loanCertificateMatch[1],user.id).first();
     if(!loan) return response({error:"Loan not found."},404,request);
     if(loan.status!=='closed' || Number(loan.outstanding_amount)!==0) return response({error:"Closure certificate is available only after the loan is fully closed."},409,request);
+    const downloadId=new URL(request.url).searchParams.get('downloadId')||'';
+    const entitlement=await env.DB.prepare("SELECT * FROM loan_certificate_downloads WHERE id=? AND loan_id=? AND user_id=?").bind(downloadId,loan.id,user.id).first();
+    if(!entitlement)return response({error:'Certificate download authorization is missing or expired. Start the download again from Loan Archive.'},402,request);
     const closure=await env.DB.prepare("SELECT id,amount_paid,reviewed_at,reviewed_by,admin_note FROM product_closure_requests WHERE product_type='loan' AND product_id=? AND user_id=? AND status='approved' ORDER BY reviewed_at DESC LIMIT 1").bind(loan.id,user.id).first();
     const payments=await env.DB.prepare("SELECT COALESCE(SUM(amount),0) AS total_paid,COUNT(*) AS payment_count FROM loan_payment_records WHERE loan_id=?").bind(loan.id).first();
-    return response({certificate:{certificateNumber:`NLC-${String(loan.loan_number||loan.id).replace(/[^A-Za-z0-9]/g,'').slice(-16).toUpperCase()}`,loanNumber:loan.loan_number,principalAmount:loan.principal_amount,totalRecordedPayments:Number(payments?.total_paid||0),paymentCount:Number(payments?.payment_count||0),outstandingAmount:0,status:'closed',closedAt:closure?.reviewed_at||loan.updated_at,issuedAt:new Date().toISOString(),note:'NovaBank fictional banking simulator certificate; not a real financial institution document.'}},200,request);
+    return response({certificate:{downloadNumber:Number(entitlement?.download_number||1),downloadFee:Number(entitlement?.fee_amount||0),paymentMethod:entitlement?.payment_method,certificateNumber:`NLC-${String(loan.loan_number||loan.id).replace(/[^A-Za-z0-9]/g,'').slice(-16).toUpperCase()}`,loanNumber:loan.loan_number,principalAmount:loan.principal_amount,totalRecordedPayments:Number(payments?.total_paid||0),paymentCount:Number(payments?.payment_count||0),outstandingAmount:0,status:'closed',closedAt:closure?.reviewed_at||loan.updated_at,issuedAt:new Date().toISOString(),note:'NovaBank fictional banking simulator certificate; not a real financial institution document.'}},200,request);
   }
   const foreclosureQuoteMatch=path.match(/^\/api\/loans\/([^/]+)\/foreclosure-quote$/);
   if(method==='GET' && foreclosureQuoteMatch){
