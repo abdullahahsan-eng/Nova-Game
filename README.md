@@ -100,3 +100,35 @@ This release extends the existing v11.3.1 Worker/D1 architecture. It is a fictio
 3. Deploy the updated Worker and public assets using the current Wrangler configuration; keep the existing D1 database ID, binding, secrets and auth settings.
 4. Sign in as Super Admin and verify the Advanced Credit & Lending Suite panel. Test customer limit request, pre-approved offer consent, card invitation conversion, upgrade/downgrade request review, pricing edits and loan counter-offer consent.
 5. Verify the original card outstanding, ledger, loan schedule and audit history remain intact. Do not reset or recreate D1.
+
+
+# v12.0.0 – Separate Cards & Loans Dashboard (implementation build)
+- Customer navigation now separates **My Cards** and **My Loans** into independent dashboard views.
+- Loan dashboard shows portfolio summary metrics and individual loan cards.
+- Loan cards use a compact `paid / total EMIs` progress indicator. Detailed EMI schedule remains available under an expandable section; the underlying EMI schedule and payment history are retained.
+- Card dashboard shows credit limit, outstanding, available credit, active card count, card-specific actions, recent card transactions and links to the existing Credit & Offers Centre.
+- Customer limit enhancement and card upgrade/downgrade request actions are now available directly from each active card.
+- Existing card, loan, repayment, statement, foreclosure and approval endpoints are reused. No D1 schema or migration changes are required for this dashboard foundation.
+
+## v12.0.0 implementation status
+This ZIP is the first implementation build of the approved v12.0.0 scope, not the completed full release. The following approved items still require implementation and verification before calling the release complete:
+- Full AutoPay mandate and debit execution workflow.
+- Loan top-up request, admin review, consent and disbursement workflow.
+- Unified Credit Profile and credit utilisation analytics in the new dashboard.
+- Complete Document Centre aggregation for sanction letters, statements, receipts and certificates.
+- Admin-side dedicated Card and Loan management dashboard refinements.
+- Full workflow, accessibility, responsive layout and live staging regression tests.
+
+No live Cloudflare deployment or production D1 change was performed. Preserve the current D1 database and test on a cloned staging database.
+
+
+# v12.1.0 – Credit Hub & Loan Payment Reconciliation
+- Added a dedicated Super Admin Credit Hub tab and moved the Advanced Credit & Lending Suite controls into it.
+- Added a Super Admin-only Loan Payment Reconciliation queue.
+- The queue matches an existing customer-account ledger debit and Treasury loan-repayment credit by the same transaction group and amount.
+- Recovery restores only the missing `loan_payment_records` history row; it does not debit the customer, post Treasury again, or change loan outstanding.
+- Added `transaction_group` to loan payment records through additive migration `005_loan_payment_reconciliation.sql`; new EMI and part-payment records persist their source group.
+- Customer credit offers are now placed in My Cards and My Loans rather than injected into the general dashboard.
+- Restored the debit card preview inside My Cards.
+- Closed loans are separated into a Loan Archive with statement and closure-certificate actions.
+- No live Cloudflare deployment or production D1 data change was performed.

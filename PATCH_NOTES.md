@@ -187,3 +187,22 @@ Simulator only. NovaBank does not provide real credit, money, interest or regula
 - Added customer offer centre and Super Admin suite panel.
 - Migration `004_advanced_credit_lending_suite.sql` creates additive tables only. Worker adds loan snapshot columns using idempotent `ensureColumn`.
 - No live Cloudflare deployment or D1 test was performed. Follow the v11.4.0 README staging checklist.
+
+
+# v12.0.0 – Separate Cards & Loans Dashboard (implementation build)
+- Split customer navigation into My Cards and My Loans.
+- Added loan/card summary metrics and independent dashboard containers.
+- Replaced the always-expanded EMI list in loan cards with a paid/total progress bar; full EMI details remain expandable and stored.
+- Added card-specific customer actions for limit enhancement and upgrade/downgrade requests using existing v11.4 API routes.
+- No schema migration or database reset required for this UI foundation.
+- This is not yet the complete approved scope: AutoPay, Loan Top-up, unified Credit Profile/Utilisation, full Document Centre and dedicated Admin dashboard refinements remain pending.
+
+
+# v12.1.0 – Credit Hub & Loan Payment Reconciliation
+- Dedicated Credit Hub admin tab.
+- Reconciliation queue for matching account debit + Treasury credit pairs with missing loan payment history.
+- Safe recovery writes only the missing payment-history record; no duplicate debit/Treasury posting.
+- Transaction group is stored for new EMI and part-payment records.
+- Customer offer widgets moved into card/loan sections; debit card restored in My Cards.
+- Closed loans separated into Loan Archive.
+- Additive D1 migration: `migrations/005_loan_payment_reconciliation.sql`.

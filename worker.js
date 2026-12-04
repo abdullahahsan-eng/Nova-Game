@@ -1942,6 +1942,8 @@ async function route(request, env) {
   const customerLoanPay=method==='POST' && path==='/api/loan-payments';
   const branchLoanPay=method==='POST' && path==='/api/branch/loan-payment';
   if ((method==='POST' && oldRepayMatch) || customerLoanPay || branchLoanPay) {
+    await ensureColumn(env,'loan_payment_records','transaction_group','TEXT');
+    await env.DB.prepare("CREATE UNIQUE INDEX IF NOT EXISTS idx_loan_payment_transaction_group ON loan_payment_records(transaction_group) WHERE transaction_group IS NOT NULL").run();
     await ensureBranchOperations(env); await ensureTreasury(env);
     const staffPayment=branchLoanPay;
     if(staffPayment && !(await branchAllowed(user,method,path))) return response({error:'Branch teller permission required.'},403,request);
@@ -1979,7 +1981,7 @@ async function route(request, env) {
     }
     operations.push(env.DB.prepare("UPDATE demo_loans SET outstanding_amount=?,remaining_months=?,status=?,updated_at=datetime('now') WHERE id=? AND outstanding_amount=? AND status='active'").bind(outstanding,schedule.filter(e=>{const a=allocations.find(x=>x.id===e.id);return a? a.paidAfter<a.amount : e.status!=='paid';}).length,outstanding===0?'closed':'active',loan.id,Number(loan.outstanding_amount)));
     for(const a of allocations) operations.push(env.DB.prepare("UPDATE loan_emi_schedule SET paid_amount=?,status=?,paid_at=CASE WHEN ?='paid' THEN datetime('now') ELSE paid_at END,transaction_group=? WHERE id=? AND status IN ('pending')").bind(a.paidAfter,a.paidAfter>=a.amount?'paid':'pending',a.paidAfter>=a.amount?'paid':'pending',group,a.id));
-    operations.push(env.DB.prepare("INSERT INTO loan_payment_records(id,idempotency_key,loan_id,loan_number,borrower_user_id,payer_user_id,payer_account_id,payment_method,amount,reference,actor_user_id,allocations_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)").bind(paymentId,idem,loan.id,loan.loan_number,loan.user_id,payerAccount?.owner_id||null,payerAccount?.id||null,methodType,amount,reference,user.id,JSON.stringify(allocations)));
+    operations.push(env.DB.prepare("INSERT INTO loan_payment_records(id,idempotency_key,loan_id,loan_number,borrower_user_id,payer_user_id,payer_account_id,payment_method,amount,reference,actor_user_id,allocations_json,transaction_group) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)").bind(paymentId,idem,loan.id,loan.loan_number,loan.user_id,payerAccount?.owner_id||null,payerAccount?.id||null,methodType,amount,reference,user.id,JSON.stringify(allocations),group));
     await env.DB.batch(operations);
     await postTreasury(env,user,'loan_repayment',amount,`Loan repayment · ${loan.loan_number} · ${methodType}`,'loan_payment',paymentId,group);
     if(outstanding===0) await env.DB.prepare("UPDATE loan_applications SET status='closed',updated_at=datetime('now') WHERE id=?").bind(loan.application_id).run();
@@ -1990,6 +1992,8 @@ async function route(request, env) {
 
   const partPaymentMatch=path.match(/^\/api\/loans\/([^/]+)\/part-payment$/);
   if(method==='POST' && partPaymentMatch){
+    await ensureColumn(env,'loan_payment_records','transaction_group','TEXT');
+    await env.DB.prepare("CREATE UNIQUE INDEX IF NOT EXISTS idx_loan_payment_transaction_group ON loan_payment_records(transaction_group) WHERE transaction_group IS NOT NULL").run();
     await ensureBranchOperations(env); await ensureTreasury(env);
     if(STAFF_ROLES.has(staffRole(user))) return response({error:'Staff accounts cannot perform customer banking actions.'},403,request);
     const d=await body(request), loan=await env.DB.prepare("SELECT * FROM demo_loans WHERE id=? AND user_id=? AND status='active'").bind(partPaymentMatch[1],user.id).first();
@@ -2011,7 +2015,7 @@ async function route(request, env) {
       env.DB.prepare("UPDATE accounts SET balance=balance-? WHERE id=? AND user_id=? AND status='active' AND balance>=?").bind(amount,account.id,user.id,amount),
       env.DB.prepare("INSERT INTO ledger(id,account_id,transaction_group,type,amount,balance_after,description) SELECT ?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM accounts WHERE id=? AND balance=?)").bind(uid(),account.id,group,'loan_repayment',amount,Number(account.balance)-amount,`Loan principal part-payment · ${loan.loan_number}`,account.id,Number(account.balance)-amount),
       env.DB.prepare("UPDATE demo_loans SET outstanding_amount=?,monthly_payment=?,remaining_months=?,updated_at=datetime('now') WHERE id=? AND user_id=? AND status='active' AND outstanding_amount=? AND EXISTS(SELECT 1 FROM ledger WHERE transaction_group=? AND type='loan_repayment')").bind(after,newEmi,Math.ceil(after/Math.max(100,newEmi)),loan.id,user.id,before,group),
-      env.DB.prepare("INSERT INTO loan_payment_records(id,idempotency_key,loan_id,loan_number,borrower_user_id,payer_user_id,payer_account_id,payment_method,amount,reference,actor_user_id,allocations_json) SELECT ?,?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM demo_loans WHERE id=? AND outstanding_amount=?)").bind(paymentId,idem,loan.id,loan.loan_number,user.id,user.id,account.id,'account',amount,reference,user.id,JSON.stringify([{type:'principal_part_payment',amount}]),loan.id,after)
+      env.DB.prepare("INSERT INTO loan_payment_records(id,idempotency_key,loan_id,loan_number,borrower_user_id,payer_user_id,payer_account_id,payment_method,amount,reference,actor_user_id,allocations_json,transaction_group) SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM demo_loans WHERE id=? AND outstanding_amount=?)").bind(paymentId,idem,loan.id,loan.loan_number,user.id,user.id,account.id,'account',amount,reference,user.id,JSON.stringify([{type:'principal_part_payment',amount}]),group,loan.id,after)
     ];
     let scheduleRemaining=after;
     for(let i=0;i<pending.length;i++){
@@ -2495,6 +2499,81 @@ async function route(request, env) {
     await notify(env,user.id,'Card change request submitted',`Your ${kind} request is awaiting review.`);
     return response({ok:true,id,feeSnapshot:fee},201,request);
   }
+
+  // Loan payment reconciliation: only recover a missing history row when the original
+  // account debit and matching Treasury credit share the same immutable transaction group.
+  if (path === '/api/admin/loan-payment-reconciliation' && method === 'GET') {
+    if (!isSuperAdmin(user)) return response({error:'Super Admin access required.'},403,request);
+    await ensureColumn(env,'loan_payment_records','transaction_group','TEXT');
+    await env.DB.prepare("CREATE UNIQUE INDEX IF NOT EXISTS idx_loan_payment_transaction_group ON loan_payment_records(transaction_group) WHERE transaction_group IS NOT NULL").run();
+    const rows=await env.DB.prepare(`
+      SELECT l.transaction_group,l.account_id,l.amount,l.description,l.created_at,
+             a.user_id AS payer_user_id,a.account_number,
+             dl.id AS loan_id,dl.loan_number,dl.user_id AS borrower_user_id,dl.status AS loan_status,
+             t.amount AS treasury_amount,t.source_type,t.source_id,
+             (SELECT COUNT(*) FROM loan_emi_schedule s WHERE s.loan_id=dl.id AND s.transaction_group=l.transaction_group) AS linked_emi_count
+      FROM ledger l
+      JOIN treasury_ledger t ON t.transaction_group=l.transaction_group
+        AND t.type='loan_repayment' AND t.amount=l.amount
+      JOIN accounts a ON a.id=l.account_id
+      JOIN demo_loans dl ON l.description LIKE '%' || dl.loan_number || '%'
+      WHERE l.type='loan_repayment'
+        AND t.source_type='loan_payment'
+        AND NOT EXISTS (SELECT 1 FROM loan_payment_records p WHERE p.transaction_group=l.transaction_group)
+      ORDER BY l.created_at DESC LIMIT 200
+    `).all();
+    return response({candidates:rows.results||[]},200,request);
+  }
+  const loanReconMatch=path.match(/^\/api\/admin\/loan-payment-reconciliation\/([A-Za-z0-9._:-]{8,100})\/recover$/);
+  if (loanReconMatch && method === 'POST') {
+    if (!isSuperAdmin(user)) return response({error:'Super Admin access required.'},403,request);
+    await ensureColumn(env,'loan_payment_records','transaction_group','TEXT');
+    await env.DB.prepare("CREATE UNIQUE INDEX IF NOT EXISTS idx_loan_payment_transaction_group ON loan_payment_records(transaction_group) WHERE transaction_group IS NOT NULL").run();
+    const group=loanReconMatch[1];
+    const match=await env.DB.prepare(`
+      SELECT l.transaction_group,l.account_id,l.amount,l.description,l.created_at,
+             a.user_id AS payer_user_id,
+             dl.id AS loan_id,dl.loan_number,dl.user_id AS borrower_user_id
+      FROM ledger l
+      JOIN treasury_ledger t ON t.transaction_group=l.transaction_group
+        AND t.type='loan_repayment' AND t.amount=l.amount
+      JOIN accounts a ON a.id=l.account_id
+      JOIN demo_loans dl ON l.description LIKE '%' || dl.loan_number || '%'
+      WHERE l.transaction_group=? AND l.type='loan_repayment'
+        AND t.source_type='loan_payment'
+        AND NOT EXISTS (SELECT 1 FROM loan_payment_records p WHERE p.transaction_group=l.transaction_group)
+      LIMIT 1
+    `).bind(group).first();
+    if(!match) return response({error:'Matching debit, Treasury credit and missing payment record could not be verified. No data was changed.'},409,request);
+    const emi=await env.DB.prepare("SELECT COUNT(*) AS n FROM loan_emi_schedule WHERE loan_id=? AND transaction_group=?").bind(match.loan_id,group).first();
+    if(!Number(emi?.n||0)) return response({error:'No EMI allocation is linked to this transaction group. Manual recovery is blocked to avoid an incorrect loan history.'},409,request);
+    const reference=`NVP-REC-${group.replace(/[^A-Za-z0-9]/g,'').slice(0,18).toUpperCase()}`;
+    const id=`recon-${group}`;
+    const idem=`recovered-${group}`;
+    try {
+      await env.DB.prepare(`
+        INSERT INTO loan_payment_records
+          (id,idempotency_key,loan_id,loan_number,borrower_user_id,payer_user_id,payer_account_id,
+           payment_method,amount,reference,actor_user_id,allocations_json,transaction_group)
+        SELECT ?,?,?,?,?,?,?,'account',?,?,?,?,?
+        WHERE NOT EXISTS(SELECT 1 FROM loan_payment_records WHERE transaction_group=?)
+      `).bind(id,idem,match.loan_id,match.loan_number,match.borrower_user_id,match.payer_user_id,
+        match.account_id,match.amount,reference,user.id,
+        JSON.stringify([{type:'reconciled_existing_ledger_payment',transactionGroup:group,amount:match.amount}]),
+        group,group).run();
+    } catch(e) {
+      return response({error:'Recovery was not completed: '+String(e.message||e)},409,request);
+    }
+    await audit(env,user,'loan_payment_record_recovered','demo_loan',match.loan_id,{
+      loanNumber:match.loan_number,transactionGroup:group,amount:match.amount,
+      source:'matched account ledger + Treasury ledger; no new debit or Treasury posting'
+    });
+    await notify(env,match.borrower_user_id,'Loan payment history updated',
+      `An existing payment of NVR ${(Number(match.amount)/100).toFixed(2)} has been reconciled to loan ${match.loan_number}. No additional debit was made.`);
+    return response({ok:true,loanNumber:match.loan_number,amount:match.amount,reference,
+      message:'Existing payment history record restored. No account debit or Treasury posting was created.'},200,request);
+  }
+
   if(path==='/api/admin/credit-suite' && method==='GET'){
     if(!isSuperAdmin(user))return response({error:'Super Admin access required.'},403,request);
     const [limits,limitOffers,invites,counters,changes,products]=await Promise.all([
