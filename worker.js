@@ -1085,6 +1085,26 @@ async function route(request, env) {
     const access=await env.DB.prepare('SELECT enabled,download_count,last_download_at FROM loan_certificate_access WHERE loan_id=?').bind(loan.id).first();
     return response({enabled:Number(access?.enabled??1)===1,downloadCount:Number(access?.download_count||0),lastDownloadAt:access?.last_download_at||null},200,request);
   }
+  if(path==='/api/admin/download-centre/search' && method==='GET'){
+    if(!isSuperAdmin(user))return response({error:'Super Admin access required.'},403,request);
+    const q=(new URL(request.url).searchParams.get('q')||'').trim();
+    if(q.length<3)return response({error:'Enter at least 3 characters.'},400,request);
+    const rows=await env.DB.prepare(`SELECT l.id AS loan_id,l.loan_number,l.principal_amount,l.outstanding_amount,l.status,l.updated_at AS loan_updated_at,u.id AS user_id,u.display_name,u.username,u.email,a.account_number,COALESCE(x.enabled,1) AS download_enabled,COALESCE(x.download_count,0) AS download_count,x.last_download_at,(SELECT COUNT(*) FROM loan_certificate_downloads d WHERE d.loan_id=l.id) AS paid_or_free_issues FROM demo_loans l JOIN users u ON u.id=l.user_id LEFT JOIN accounts a ON a.id=l.account_id LEFT JOIN loan_certificate_access x ON x.loan_id=l.id WHERE l.status='closed' AND l.outstanding_amount=0 AND (l.loan_number LIKE ? OR a.account_number LIKE ? OR u.display_name LIKE ? OR u.username LIKE ?) ORDER BY l.updated_at DESC LIMIT 100`).bind(`%${q}%`,`%${q}%`,`%${q}%`,`%${q}%`).all();
+    return response({loans:rows.results||[]},200,request);
+  }
+  const adminCertificateMatch=path.match(/^\/api\/admin\/download-centre\/([^/]+)\/certificate$/);
+  if(method==='GET' && adminCertificateMatch){
+    if(!isSuperAdmin(user))return response({error:'Super Admin access required.'},403,request);
+    const loan=await env.DB.prepare("SELECT l.id,l.user_id,l.loan_number,l.principal_amount,l.outstanding_amount,l.status,l.updated_at,a.account_number,u.display_name,u.username FROM demo_loans l JOIN users u ON u.id=l.user_id LEFT JOIN accounts a ON a.id=l.account_id WHERE l.id=? AND l.status='closed' AND l.outstanding_amount=0").bind(adminCertificateMatch[1]).first();
+    if(!loan)return response({error:'Fully closed loan with zero outstanding was not found.'},404,request);
+    const [closure,payments,access]=await Promise.all([
+      env.DB.prepare("SELECT reviewed_at FROM product_closure_requests WHERE product_type='loan' AND product_id=? AND user_id=? AND status='approved' ORDER BY reviewed_at DESC LIMIT 1").bind(loan.id,loan.user_id).first(),
+      env.DB.prepare("SELECT COALESCE(SUM(amount),0) AS total_paid,COUNT(*) AS payment_count FROM loan_payment_records WHERE loan_id=?").bind(loan.id).first(),
+      env.DB.prepare('SELECT download_count,last_download_at FROM loan_certificate_access WHERE loan_id=?').bind(loan.id).first()
+    ]);
+    await audit(env,user,'admin_loan_closure_certificate_viewed','demo_loan',loan.id,{loanNumber:loan.loan_number,channel:'download_centre'});
+    return response({certificate:{certificateNumber:`NLC-${String(loan.loan_number||loan.id).replace(/[^A-Za-z0-9]/g,'').slice(-16).toUpperCase()}`,loanNumber:loan.loan_number,customerName:loan.display_name||loan.username,accountNumber:loan.account_number,principalAmount:Number(loan.principal_amount||0),totalRecordedPayments:Number(payments?.total_paid||0),paymentCount:Number(payments?.payment_count||0),outstandingAmount:0,status:'closed',closedAt:closure?.reviewed_at||loan.updated_at,issuedAt:new Date().toISOString(),downloadCount:Number(access?.download_count||0),lastDownloadAt:access?.last_download_at||null,note:'NovaBank fictional banking simulator certificate; not a real financial institution document.'}},200,request);
+  }
   if(path==='/api/admin/certificate-access' && method==='GET'){
     if(!isSuperAdmin(user))return response({error:'Super Admin access required.'},403,request);
     const rows=await env.DB.prepare(`SELECT l.id AS loan_id,l.loan_number,l.status,l.outstanding_amount,u.display_name,u.username,a.account_number,COALESCE(x.enabled,1) AS enabled,COALESCE(x.download_count,0) AS download_count,x.last_download_at FROM demo_loans l JOIN users u ON u.id=l.user_id LEFT JOIN accounts a ON a.id=l.account_id LEFT JOIN loan_certificate_access x ON x.loan_id=l.id WHERE l.status='closed' AND l.outstanding_amount=0 ORDER BY l.updated_at DESC LIMIT 500`).all();
