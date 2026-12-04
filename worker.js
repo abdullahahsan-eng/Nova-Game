@@ -1369,18 +1369,23 @@ async function route(request, env) {
     )`).run();
     await env.DB.prepare(`CREATE TABLE IF NOT EXISTS money_requests (id TEXT PRIMARY KEY,user_id TEXT NOT NULL,account_id TEXT NOT NULL,type TEXT NOT NULL,amount INTEGER NOT NULL,description TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'pending',admin_note TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL DEFAULT (datetime('now')),reviewed_at TEXT,reviewed_by TEXT,review_token TEXT)`).run();
     await env.DB.prepare(`CREATE TABLE IF NOT EXISTS account_closure_requests (id TEXT PRIMARY KEY,user_id TEXT NOT NULL,note TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'pending',admin_note TEXT NOT NULL DEFAULT '',created_at TEXT NOT NULL DEFAULT (datetime('now')),reviewed_at TEXT,reviewed_by TEXT)`).run();
-    const [accounts, loans, cards, loanApps, cardApps, tx, closures, money, accountClosures] = await Promise.all([
+    await ensureCardTransactions(env);
+    await ensureCardColumns(env);
+    await ensureColumn(env,"card_applications","credit_score_snapshot","INTEGER NOT NULL DEFAULT 0");
+    await ensureColumn(env,"loan_applications","credit_score_snapshot","INTEGER NOT NULL DEFAULT 0");
+    const [accounts, loans, cards, loanApps, cardApps, tx, cardTx, closures, money, accountClosures] = await Promise.all([
       env.DB.prepare("SELECT * FROM accounts WHERE user_id=? ORDER BY opened_at DESC").bind(customerId).all(),
       env.DB.prepare("SELECT * FROM demo_loans WHERE user_id=? ORDER BY created_at DESC").bind(customerId).all(),
       env.DB.prepare("SELECT * FROM virtual_cards WHERE user_id=? ORDER BY created_at DESC").bind(customerId).all(),
-      env.DB.prepare("SELECT id,requested_amount,tenure_months,sanctioned_amount,status,admin_note,created_at,updated_at,deleted_at FROM loan_applications WHERE user_id=? ORDER BY created_at DESC").bind(customerId).all(),
-      env.DB.prepare("SELECT id,requested_limit,sanctioned_limit,status,admin_note,created_at,updated_at,deleted_at FROM card_applications WHERE user_id=? ORDER BY created_at DESC").bind(customerId).all(),
+      env.DB.prepare("SELECT id,requested_amount,tenure_months,sanctioned_amount,status,admin_note,created_at,updated_at,deleted_at,credit_score_snapshot FROM loan_applications WHERE user_id=? ORDER BY created_at DESC").bind(customerId).all(),
+      env.DB.prepare("SELECT id,requested_limit,sanctioned_limit,status,admin_note,created_at,updated_at,deleted_at,credit_score_snapshot,monthly_income,existing_emi,loan_outstanding,existing_debt FROM card_applications WHERE user_id=? ORDER BY created_at DESC").bind(customerId).all(),
       env.DB.prepare("SELECT l.* FROM ledger l JOIN accounts a ON a.id=l.account_id WHERE a.user_id=? ORDER BY l.created_at DESC LIMIT 50").bind(customerId).all(),
+      env.DB.prepare("SELECT t.*,c.product_code,c.masked_number FROM card_transactions t JOIN virtual_cards c ON c.id=t.card_id WHERE t.user_id=? ORDER BY t.created_at DESC LIMIT 100").bind(customerId).all(),
       env.DB.prepare("SELECT * FROM product_closure_requests WHERE user_id=? ORDER BY created_at DESC LIMIT 100").bind(customerId).all(),
       env.DB.prepare("SELECT * FROM money_requests WHERE user_id=? ORDER BY created_at DESC LIMIT 100").bind(customerId).all(),
       env.DB.prepare("SELECT * FROM account_closure_requests WHERE user_id=? ORDER BY created_at DESC LIMIT 100").bind(customerId).all()
     ]);
-    return response({ customer, accounts:accounts.results||[], loans:loans.results||[], cards:cards.results||[], loanApplications:loanApps.results||[], cardApplications:cardApps.results||[], transactions:tx.results||[], closureRequests:closures.results||[], moneyRequests:money.results||[], accountClosureRequests:accountClosures.results||[] },200,request);
+    return response({ customer, accounts:accounts.results||[], loans:loans.results||[], cards:cards.results||[], loanApplications:loanApps.results||[], cardApplications:cardApps.results||[], transactions:tx.results||[], cardTransactions:cardTx.results||[], closureRequests:closures.results||[], moneyRequests:money.results||[], accountClosureRequests:accountClosures.results||[] },200,request);
   }
 
   const accountStatusMatch = path.match(/^\/api\/admin\/accounts\/([^/]+)\/status$/);
@@ -2300,7 +2305,7 @@ async function route(request, env) {
     return response({error:'Branch Counter endpoint not found.'},404,request);
   }
 
-  if (method === "POST" && path.startsWith("/api/admin/")) {
+  if (method === "POST" && path.startsWith("/api/admin/") && path !== "/api/admin/credit-suite/action") {
     if (!hasStaffPermission(user, method, path)) return response({error:"Insufficient role permission."},403,request);
     const d = await body(request);
 
