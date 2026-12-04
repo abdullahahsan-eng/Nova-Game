@@ -1071,6 +1071,36 @@ async function route(request, env) {
   )`).run();
   await ensureColumn(env,'loan_certificate_downloads','idempotency_key','TEXT');
   await env.DB.prepare('CREATE UNIQUE INDEX IF NOT EXISTS idx_certificate_download_idem ON loan_certificate_downloads(idempotency_key) WHERE idempotency_key IS NOT NULL').run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS loan_certificate_access (
+    loan_id TEXT PRIMARY KEY REFERENCES demo_loans(id), enabled INTEGER NOT NULL DEFAULT 1,
+    download_count INTEGER NOT NULL DEFAULT 0, last_download_at TEXT, last_download_by TEXT,
+    updated_by TEXT, updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  )`).run();
+  await env.DB.prepare("INSERT OR IGNORE INTO loan_certificate_access(loan_id,enabled,download_count,last_download_at) SELECT loan_id,0,COUNT(*),MAX(created_at) FROM loan_certificate_downloads GROUP BY loan_id").run();
+  if(path==='/api/loans/certificate-access-status' && method==='GET'){
+    const loanId=new URL(request.url).searchParams.get('loanId')||'';
+    const loan=await env.DB.prepare("SELECT id FROM demo_loans WHERE id=? AND user_id=? AND status='closed' AND outstanding_amount=0").bind(loanId,user.id).first();
+    if(!loan)return response({error:'Closed loan not found.'},404,request);
+    await env.DB.prepare('INSERT OR IGNORE INTO loan_certificate_access(loan_id) VALUES(?)').bind(loan.id).run();
+    const access=await env.DB.prepare('SELECT enabled,download_count,last_download_at FROM loan_certificate_access WHERE loan_id=?').bind(loan.id).first();
+    return response({enabled:Number(access?.enabled??1)===1,downloadCount:Number(access?.download_count||0),lastDownloadAt:access?.last_download_at||null},200,request);
+  }
+  if(path==='/api/admin/certificate-access' && method==='GET'){
+    if(!isSuperAdmin(user))return response({error:'Super Admin access required.'},403,request);
+    const rows=await env.DB.prepare(`SELECT l.id AS loan_id,l.loan_number,l.status,l.outstanding_amount,u.display_name,u.username,a.account_number,COALESCE(x.enabled,1) AS enabled,COALESCE(x.download_count,0) AS download_count,x.last_download_at FROM demo_loans l JOIN users u ON u.id=l.user_id LEFT JOIN accounts a ON a.id=l.account_id LEFT JOIN loan_certificate_access x ON x.loan_id=l.id WHERE l.status='closed' AND l.outstanding_amount=0 ORDER BY l.updated_at DESC LIMIT 500`).all();
+    return response({loans:rows.results||[]},200,request);
+  }
+  const certificateAccessMatch=path.match(/^\/api\/admin\/certificate-access\/([^/]+)$/);
+  if(method==='POST' && certificateAccessMatch){
+    if(!isSuperAdmin(user))return response({error:'Super Admin access required.'},403,request);
+    const d=await body(request),loanId=certificateAccessMatch[1],enabled=d.enabled===true||d.enabled===1||d.enabled==='true';
+    const loan=await env.DB.prepare("SELECT id FROM demo_loans WHERE id=? AND status='closed' AND outstanding_amount=0").bind(loanId).first();
+    if(!loan)return response({error:'Fully closed loan not found.'},404,request);
+    await env.DB.prepare('INSERT OR IGNORE INTO loan_certificate_access(loan_id) VALUES(?)').bind(loanId).run();
+    await env.DB.prepare("UPDATE loan_certificate_access SET enabled=?,updated_by=?,updated_at=datetime('now') WHERE loan_id=?").bind(enabled?1:0,user.id,loanId).run();
+    await audit(env,user,enabled?'loan_certificate_download_enabled':'loan_certificate_download_disabled','demo_loan',loanId,{enabled});
+    return response({ok:true,enabled,message:enabled?'Customer certificate download enabled.':'Customer certificate download disabled.'},200,request);
+  }
   if(path==='/api/admin/certificate-settings' && method==='GET'){
     if(!isSuperAdmin(user))return response({error:'Super Admin access required.'},403,request);
     const [settings,history]=await Promise.all([
@@ -1091,6 +1121,9 @@ async function route(request, env) {
   if(method==='POST' && certificatePayMatch){
     const d=await body(request),methodType=String(d.paymentMethod||''),idem=String(d.idempotencyKey||'').slice(0,100),loan=await env.DB.prepare("SELECT * FROM demo_loans WHERE id=? AND user_id=? AND status='closed' AND outstanding_amount=0").bind(certificatePayMatch[1],user.id).first();
     if(!loan)return response({error:'A fully closed loan belonging to your account is required.'},404,request);
+    await env.DB.prepare('INSERT OR IGNORE INTO loan_certificate_access(loan_id) VALUES(?)').bind(loan.id).run();
+    const certificateAccess=await env.DB.prepare('SELECT enabled FROM loan_certificate_access WHERE loan_id=?').bind(loan.id).first();
+    if(Number(certificateAccess?.enabled??1)!==1)return response({error:'Certificate download is currently disabled by Super Admin. Please contact support.'},403,request);
     if(!idem)return response({error:'Payment idempotency key is required.'},400,request);
     const prior=await env.DB.prepare('SELECT * FROM loan_certificate_downloads WHERE idempotency_key=? AND loan_id=? AND user_id=?').bind(idem,loan.id,user.id).first();
     if(prior)return response({ok:true,free:prior.payment_method==='free',reference:prior.payment_reference,fee:prior.fee_amount,downloadNumber:prior.download_number,downloadId:prior.id,message:'This certificate download payment was already processed.'},200,request);
@@ -1135,6 +1168,11 @@ async function route(request, env) {
     const downloadId=new URL(request.url).searchParams.get('downloadId')||'';
     const entitlement=await env.DB.prepare("SELECT * FROM loan_certificate_downloads WHERE id=? AND loan_id=? AND user_id=?").bind(downloadId,loan.id,user.id).first();
     if(!entitlement)return response({error:'Certificate download authorization is missing or expired. Start the download again from Loan Archive.'},402,request);
+    await env.DB.prepare('INSERT OR IGNORE INTO loan_certificate_access(loan_id) VALUES(?)').bind(loan.id).run();
+    const access=await env.DB.prepare('SELECT enabled FROM loan_certificate_access WHERE loan_id=?').bind(loan.id).first();
+    if(Number(access?.enabled??1)!==1)return response({error:'Certificate download has already been used or disabled by Super Admin.'},403,request);
+    const consumed=await env.DB.prepare("UPDATE loan_certificate_access SET enabled=0,download_count=download_count+1,last_download_at=datetime('now'),last_download_by=?,updated_at=datetime('now') WHERE loan_id=? AND enabled=1").bind(user.id,loan.id).run();
+    if(Number(consumed?.meta?.changes||0)!==1)return response({error:'Certificate download is already used. Contact Super Admin to enable it again.'},409,request);
     const closure=await env.DB.prepare("SELECT id,amount_paid,reviewed_at,reviewed_by,admin_note FROM product_closure_requests WHERE product_type='loan' AND product_id=? AND user_id=? AND status='approved' ORDER BY reviewed_at DESC LIMIT 1").bind(loan.id,user.id).first();
     const payments=await env.DB.prepare("SELECT COALESCE(SUM(amount),0) AS total_paid,COUNT(*) AS payment_count FROM loan_payment_records WHERE loan_id=?").bind(loan.id).first();
     return response({certificate:{downloadNumber:Number(entitlement?.download_number||1),downloadFee:Number(entitlement?.fee_amount||0),paymentMethod:entitlement?.payment_method,certificateNumber:`NLC-${String(loan.loan_number||loan.id).replace(/[^A-Za-z0-9]/g,'').slice(-16).toUpperCase()}`,loanNumber:loan.loan_number,principalAmount:loan.principal_amount,totalRecordedPayments:Number(payments?.total_paid||0),paymentCount:Number(payments?.payment_count||0),outstandingAmount:0,status:'closed',closedAt:closure?.reviewed_at||loan.updated_at,issuedAt:new Date().toISOString(),note:'NovaBank fictional banking simulator certificate; not a real financial institution document.'}},200,request);
