@@ -25,3 +25,12 @@
 #staffList .permission-grid{grid-template-columns:repeat(2,minmax(0,1fr));margin:12px 0}#staffList .permission-option{min-height:42px}
 @media(max-width:760px){.permission-groups{grid-template-columns:1fr}.permission-grid{grid-template-columns:1fr 1fr}}
 @media(max-width:440px){.permission-grid,#staffList .permission-grid{grid-template-columns:1fr}.permission-toolbar .preset-label{max-width:none}}
+
+
+/* v12.1.0 Credit Hub */
+#pane-creditHub .panel{max-width:100%}
+#advancedCreditAdmin{margin-top:16px}
+#advancedCreditAdmin h3{margin:24px 0 10px;font-size:1rem}
+#advancedCreditAdmin .item{margin:10px 0}
+.credit-recon{margin-top:28px;padding:18px;border:1px solid var(--border,rgba(255,255,255,.12));border-radius:16px;background:rgba(255,255,255,.025)}
+.credit-recon .recon-row{border-left:3px solid #20b891}

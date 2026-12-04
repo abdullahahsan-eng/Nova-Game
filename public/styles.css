@@ -125,3 +125,10 @@ body.customer-session #dashboard { display:block; }
 .credit-suite-customer-tools,.document-centre{border:1px solid var(--border,rgba(255,255,255,.12));border-radius:14px;padding:16px;margin-top:18px}
 .credit-suite-customer-tools h4,.document-centre h4{margin:0 0 8px}
 @media(max-width:640px){.dashboard-metric-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.emi-progress-heading{align-items:flex-start;flex-direction:column}}
+
+
+/* v12.1.0 customer loan archive */
+.loan-archive{margin-top:24px;padding-top:16px;border-top:1px solid var(--border,rgba(255,255,255,.12))}
+.loan-archive h4{margin:0 0 6px}
+.loan-archive .products-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px}
+.loan-archive-item{opacity:.96}
