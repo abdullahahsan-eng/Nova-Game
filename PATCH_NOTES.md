@@ -218,3 +218,19 @@ Simulator only. NovaBank does not provide real credit, money, interest or regula
 - Added additive migration `006_certificate_fee_controls.sql`. Do not rerun `schema.sql` against production.
 - This implementation build does not include AutoPay mandate execution, loan top-up disbursement, or a complete all-document aggregation centre. Those remain future work and are not represented as completed.
 - No live Cloudflare deployment or production D1 changes were performed. Test on a staging database clone first.
+
+
+## v12.9.1 — Premium public landing page
+- Updated public top navigation to NovaBank, Open Account, Customer Login and Support.
+- Moved Forgot Username & Password and Help & Account Access into the Support dropdown while retaining their existing workflows.
+- Added a responsive public product showcase for Cards, Personal Loans, Vehicle Loans, Offers & Rewards, Nova QuickPay and Credit Intelligence.
+- Added landing-page account/login calls to action and refreshed frontend asset cache versions.
+- No Worker API, D1 schema, or migrations changed.
+
+
+## v12.9.2 — Public landing and customer workspace separation
+- Replaced the large hero Open Account CTA with a Schedule of Charges PDF link; the top navigation Open Account action remains available.
+- Kept Schedule of Charges in the public footer and removed it from customer dashboard navigation.
+- Added a customer Download Centre with shortcuts to existing transaction statements and loan documents.
+- Public hero, promotion carousel and product showcase are hidden while authenticated; public navigation actions are hidden and Log out remains available.
+- No Worker, D1 schema, or migration changes.
