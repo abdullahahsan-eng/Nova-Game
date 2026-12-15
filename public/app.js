@@ -15,6 +15,16 @@ async function forceCustomerPasswordChange(currentPassword){const next=prompt("S
 const forgotForm=$("#forgotPasswordForm"), recoveryRequestForm=$("#recoveryRequestForm");
 function showAuthRecovery(which){openAuthModal("login");$("#loginForm")?.classList.add("hidden");$(".auth-assistance")?.classList.add("hidden");forgotForm?.classList.toggle("hidden",which!=="password");recoveryRequestForm?.classList.toggle("hidden",which!=="request");if(which==="request")recoveryRequestForm?.querySelector('input[name="lookup"]')?.focus();else forgotForm?.querySelector('input[name="username"]')?.focus()}
 $("#openRecoveryModal")?.addEventListener("click",()=>showAuthRecovery("request"));
+// Public landing-page Support menu keeps the existing recovery and help workflows.
+const supportToggle=$("#supportMenuToggle"),supportMenu=$("#supportMenu");
+supportToggle?.addEventListener("click",e=>{e.stopPropagation();const opening=supportMenu?.classList.contains("hidden");supportMenu?.classList.toggle("hidden",!opening);supportToggle.setAttribute("aria-expanded",String(!!opening));});
+document.addEventListener("click",e=>{if(!e.target.closest(".support-menu-wrap")){supportMenu?.classList.add("hidden");supportToggle?.setAttribute("aria-expanded","false");}});
+$("#supportRecoveryAction")?.addEventListener("click",()=>{$("#openRecoveryModal")?.click();supportMenu?.classList.add("hidden");supportToggle?.setAttribute("aria-expanded","false");});
+$("#supportHelpAction")?.addEventListener("click",()=>{$("#openHelpModal")?.click();supportMenu?.classList.add("hidden");supportToggle?.setAttribute("aria-expanded","false");});
+$("#landingOpenAccount")?.addEventListener("click",()=>openAuthModal("register"));
+$("#landingLogin")?.addEventListener("click",()=>openAuthModal("login"));
+document.querySelectorAll("[data-landing-action]").forEach(btn=>btn.addEventListener("click",()=>openAuthModal("login")));
+
 $("#showRecoveryRequest")?.addEventListener("click",()=>showAuthRecovery("request"));
 $("#openHelpModal")?.addEventListener("click",()=>{openAuthModal("login");$("#loginForm")?.classList.add("hidden");$(".auth-assistance")?.classList.add("hidden");forgotForm?.classList.add("hidden");recoveryRequestForm?.classList.remove("hidden");const title=$("#authModalTitle");if(title)title.textContent="Help & Account Access";const copy=recoveryRequestForm?.querySelector("p");if(copy)copy.textContent="Need help signing in, forgot your username/email, or need a password reset? Submit one request for Super Admin review.";});
 $("#cancelRecoveryRequest")?.addEventListener("click",()=>{recoveryRequestForm?.reset();recoveryRequestForm?.classList.add("hidden");forgotForm?.classList.add("hidden");$("#loginForm")?.classList.remove("hidden");$(".auth-assistance")?.classList.remove("hidden");const title=$("#authModalTitle");if(title)title.textContent="Customer Login"});
