@@ -132,3 +132,8 @@ body.customer-session #dashboard { display:block; }
 .loan-archive h4{margin:0 0 6px}
 .loan-archive .products-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px}
 .loan-archive-item{opacity:.96}
+
+/* Customer-facing Schedule of Charges portal link */
+.quick-nav a.charges-nav-link{color:#08251f!important;background:linear-gradient(120deg,#50dfb0,#a4f4d7)!important;border:1px solid #50dfb0!important;font-weight:800!important;box-shadow:0 5px 18px #50dfb022}
+.quick-nav a.charges-nav-link:hover{filter:brightness(1.06);transform:translateY(-1px)}
+footer a{color:#50dfb0;text-decoration:none;font-weight:700}footer a:hover{text-decoration:underline}
